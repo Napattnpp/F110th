@@ -117,6 +117,7 @@ class ObstacleSpliner(Node):
         self.last_target_obs_id = None
         self.max_intercept_horizon = 1.5
         self.min_closing_speed = 0.4
+        self.max_static_evasion_speed = 3.5
         
         pd = ParameterDescriptor(
             type=ParameterType.PARAMETER_DOUBLE,
@@ -167,7 +168,8 @@ class ObstacleSpliner(Node):
             {'name': 'multi_obs_safety_margin', 'default': self.multi_obs_safety_margin, 'descriptor': pd},
             {'name': 'enable_predictive_intercept', 'default': self.enable_predictive_intercept, 'descriptor': pd_bool},
             {'name': 'max_intercept_horizon', 'default': self.max_intercept_horizon, 'descriptor': pd_hz},
-            {'name': 'min_closing_speed', 'default': self.min_closing_speed, 'descriptor': pd_hz}
+            {'name': 'min_closing_speed', 'default': self.min_closing_speed, 'descriptor': pd_hz},
+            {'name': 'max_static_evasion_speed', 'default': self.max_static_evasion_speed, 'descriptor': pd_acc}
         ]
 
         self.declare_all_parameters(param_dicts=param_dicts)
@@ -255,6 +257,8 @@ class ObstacleSpliner(Node):
                 self.max_intercept_horizon = param.value
             elif param_name == 'min_closing_speed':
                 self.min_closing_speed = param.value
+            elif param_name == 'max_static_evasion_speed':
+                self.max_static_evasion_speed = param.value
         
         # Ensure ascending order for spline parameters
         if self.pre_apex_1 < self.pre_apex_0:
@@ -543,6 +547,11 @@ class ObstacleSpliner(Node):
         candidate_d_apex_left = obstacle.d_left + evasion_offset_left
         candidate_d_apex_right = obstacle.d_right - evasion_offset_right
 
+        # Obstacle lateral placement bias:
+        # If obstacle is placed toward one side of the raceline, prioritize passing on the opposite side
+        # where the track is open, rather than squeezing into the narrow margin between obstacle and wall!
+        obs_d_center = getattr(obstacle, 'd_center', 0.0)
+
         # 1. If only right has safe room
         if right_gap >= nominal_safe_space and left_gap < nominal_safe_space:
             return "right", candidate_d_apex_right
@@ -566,8 +575,14 @@ class ObstacleSpliner(Node):
                     )
                 return "", 0.0
 
-        # 4. Both sides have sufficient clearance: ALWAYS pick the side with the LARGER physical track clearance!
+        # 4. Both sides have sufficient clearance:
+        # If obstacle is clearly shifted to one side (|obs_d_center| >= 0.02m), pass on the OPEN side!
+        elif obs_d_center >= 0.02 and right_gap >= nominal_safe_space:
+            return "right", candidate_d_apex_right
+        elif obs_d_center <= -0.02 and left_gap >= nominal_safe_space:
+            return "left", candidate_d_apex_left
         else:
+            # Obstacle centered on raceline: pick the side with larger physical track clearance
             if left_gap >= right_gap:
                 return "left", candidate_d_apex_left
             else:
@@ -907,6 +922,11 @@ class ObstacleSpliner(Node):
                     # In corners / braking zones / apexes: Zero acceleration boost!
                     # Strictly adhere to physical tire grip limit to prevent understeer wall collisions
                     v_target = min(v_raceline, v_lat_limits[i])
+                elif is_obs_static:
+                    # When evading a stationary obstacle: maintain steady raceline speed or cap at safe evasion speed
+                    # Never apply speed boost, preserving tire traction for steering evasion on slick floors
+                    max_static_v = getattr(self, 'max_static_evasion_speed', 3.5)
+                    v_target = min(v_raceline, v_lat_limits[i], max_static_v)
                 else:
                     # On straightaways / gentle sweeps: Apply safe passing boost and positive delta-v floor
                     v_boosted = v_raceline * speed_boost

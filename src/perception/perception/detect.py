@@ -246,19 +246,24 @@ class Detect(Node):
             self.s_array = []
             self.d_right_array = []
             self.d_left_array = []
+            min_track_margin = 0.08  # Physical floor ensuring boundary filtering doesn't invert on tight racelines
             for waypoint in waypoint_array:
                 self.s_array.append(waypoint.s_m)
-                self.d_right_array.append(
-                    waypoint.d_right-self.boundaries_inflation)
-                self.d_left_array.append(
-                    waypoint.d_left-self.boundaries_inflation)
+                # Adaptive boundary inflation: clamp inflation so effective drivable corridor doesn't invert
+                # Prevents d_right or d_left from going negative or discarding obstacles on the raceline itself.
+                inf_r = min(self.boundaries_inflation, max(0.0, waypoint.d_right - min_track_margin))
+                inf_l = min(self.boundaries_inflation, max(0.0, waypoint.d_left - min_track_margin))
+                dr_eff = max(min_track_margin, waypoint.d_right - inf_r)
+                dl_eff = max(min_track_margin, waypoint.d_left - inf_l)
+                self.d_right_array.append(dr_eff)
+                self.d_left_array.append(dl_eff)
                 resp = self.converter.get_cartesian(
-                    waypoint.s_m, -waypoint.d_right+self.boundaries_inflation)
+                    waypoint.s_m, -dr_eff)
                 points.append(Point(x=resp[0], y=resp[1], z=0.0))
                 resp = self.converter.get_cartesian(
-                    waypoint.s_m, waypoint.d_left-self.boundaries_inflation)
+                    waypoint.s_m, dl_eff)
                 points.append(Point(x=resp[0], y=resp[1], z=0.0))
-            self.smallest_d = min(self.d_right_array+self.d_left_array)
+            self.smallest_d = max(min_track_margin, min(self.d_right_array+self.d_left_array))
             self.biggest_d = max(self.d_right_array+self.d_left_array)
             self.track_length = data.wpnts[-1].s_m
 

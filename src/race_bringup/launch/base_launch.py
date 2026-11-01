@@ -92,7 +92,7 @@ def generate_launch_description():
             IncludeLaunchDescription(
                 f1tenth_gym_source,
                 launch_arguments={
-                    'map_yaml_path': PathJoinSubstitution([map_path, 'clean', [LaunchConfiguration('map_name'), '.yaml']])
+                    'map_name': LaunchConfiguration('map_name')
                 }.items()
             )
         )
@@ -166,7 +166,7 @@ def generate_launch_description():
                     pf_source,
                     launch_arguments={
                         'localize_config': os.path.join(pkg_bringup, 'config', 'localize.yaml'),
-                        'map_yaml_path': PathJoinSubstitution([map_path, 'clean', [LaunchConfiguration('map_name'), '.yaml']]),
+                        'map_yaml_path': PathJoinSubstitution([map_path, 'clean', PythonExpression(["'", LaunchConfiguration('map_name'), ".yaml'"])]),
                         'use_sim_time': LaunchConfiguration('sim')
                     }.items()
                 )

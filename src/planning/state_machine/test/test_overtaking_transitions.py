@@ -255,3 +255,39 @@ def test_avoidance_waypoint_approach_stitching():
     # Transition to avoidance spline at s=8.0m
     assert abs(local_pts[35].s_m - 8.0) < 0.15, "Transition point must connect to avoidance spline start at 8.0m"
     assert local_pts[35].d_m == 0.35, "Avoidance spline points must carry lateral offset"
+
+
+def test_overtake_does_not_abort_before_turn_when_spline_valid():
+    """Verify that when the car is approaching a turn before an obstacle,
+    even if _check_ot_sector evaluates False due to the upcoming corner,
+    the vehicle DOES NOT abort to TRAILING as long as the avoidance spline is valid.
+    """
+    class TurnEntryStateMachine(MockStateMachine):
+        @property
+        def _check_ot_sector(self):
+            return False  # Approaching turn/hairpin corner
+        @property
+        def _check_alongside_obstacle(self):
+            return False  # Still in front of obstacle
+        @property
+        def _check_availability_splini_wpts(self):
+            return True   # Avoidance spline is computed and collision-free
+
+    sm = TurnEntryStateMachine()
+    obs = Obstacle()
+    obs.s_center = 18.0
+    obs.s_start = 17.85
+    obs.s_end = 18.15
+    obs.d_center = 0.0
+    obs.vs = 0.0
+    obs.is_static = True
+    sm.obstacles = [obs]
+    sm.cur_s = 16.0
+    sm.cur_d = 0.0
+    sm.state = StateType.OVERTAKE
+    sm.state_dwell_time = 0.5
+
+    next_state = SpliniOvertakingTransition(sm)
+    assert next_state == StateType.OVERTAKE, (
+        f"Safety violation: Overtake aborted to {next_state} right in front of obstacle before turn entry!"
+    )

@@ -2,20 +2,18 @@ controller:
   ros__parameters:
     LUT_name: "ORIN1_hangar_pacejka"
     # ── Lookahead distance: L1 = q_l1 + speed * m_l1, clipped to [t_clip_min, t_clip_max] ──
-    # OSCILLATION FIX: increase t_clip_min → longer lookahead → smoother path, less oscillation
-    # Too short (<0.6m) on tight track → car snaps full steering lock and cuts into inside walls
-    # Too long (>1.5m) → car understeers wide
-    t_clip_min: 0.75      # Smooth lookahead to eliminate violent sharp corner snapping
+    # m_l1 = 0.70 provides sufficient lookahead at race speeds (v > 2.5 m/s) to prevent steering wobble / hunting
+    t_clip_min: 0.42      # Responsive turn-in for tight hairpins without late apex overshoot
     t_clip_max: 2.5       # Upper lookahead limit
-    m_l1: 0.50            # Lookahead time multiplier
-    q_l1: 0.35            # Base lookahead distance offset
+    m_l1: 0.70            # Lookahead time multiplier: eliminates steering hunting / wobbling at speed
+    q_l1: 0.15            # Base lookahead distance offset
 
     # ── Speed & Braking Lookahead ──
     speed_lookahead: 0.35            # Sample lower speeds earlier to brake BEFORE corners
-    lat_err_coeff: 0.50
+    lat_err_coeff: 1.0               # Full lateral error damping: stabilizes car immediately when off raceline
 
     # ── Steer scaling based on acceleration ──
-    acc_scaler_for_steer: 1.00       # Keep linear steering (1.15 was over-steering into inner walls under throttle)
+    acc_scaler_for_steer: 1.15       # Counteract front-wheel push under throttle
     dec_scaler_for_steer: 0.95
 
     # ── High-speed steer downscaling ──
@@ -23,7 +21,7 @@ controller:
     end_scale_speed: 8.0
     downscale_factor: 0.2
 
-    speed_lookahead_for_steer: 0.0   # Disabled corner-cutting lookup (0.22 was aggressively cutting apexes)
+    speed_lookahead_for_steer: 0.22  # Pre-samples upcoming corner speed to prepare steering angle without apex snapping
 
     ## Acceleration Based Velocity Controller Parameters
     vel_accel_mode: False

@@ -277,8 +277,8 @@ def SpliniOvertakingTransition(state_machine: StateMachine) -> StateType:
 
         # 3. Sector Boundary Abort: Approaching corner/chicane without completing pass
         # Rejoin raceline immediately rather than carrying an offline spline into a narrow turn!
-        # CRITICAL: Never abort while physically alongside an obstacle!
-        if not in_ot_sector and not is_alongside:
+        # CRITICAL: Never abort while physically alongside an obstacle OR executing a collision-free avoidance spline!
+        if not in_ot_sector and not is_alongside and not spline_valid:
             state_machine.last_valid_avoidance_wpnts = None
             return StateType.GB_TRACK if state_machine._check_gbfree else StateType.TRAILING
 

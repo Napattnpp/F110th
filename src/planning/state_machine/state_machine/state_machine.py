@@ -602,18 +602,18 @@ class StateMachine(Node):
 
         # Dynamic curvature threshold based on physical tire friction demand
         # Moving racecars at 4-6 m/s need max_curv <= 0.65 rad/m to prevent high-speed slide
-        # Crawling / stationary obstacle avoidance (< 2.0 m/s) allows up to 1.35 rad/m
-        if self._is_primary_obstacle_static or ego_speed < 2.0:
-            eff_max_curv = max(max_curv, min(1.35, 6.0 / (ego_speed**2 + 1.0)))
-            eff_runway = min(runway_wpnts, 8)
-            eff_min_width = 1.10  # Allow narrower corridors for low-speed pass
+        # Stationary obstacle avoidance scales smoothly with speed-dependent lateral grip (up to 1.40 rad/m)
+        if self._is_primary_obstacle_static or ego_speed < 2.5:
+            eff_max_curv = max(max_curv, min(1.40, 7.5 / (ego_speed**1.5 + 0.5)))
+            eff_runway = min(runway_wpnts, 6)
+            eff_min_width = 0.80  # Allow compact lab track corridors (car width 0.28m + obs ~0.30m)
         else:
             eff_max_curv = max_curv
             eff_runway = runway_wpnts
-            eff_min_width = 1.40
+            eff_min_width = 1.20
 
         wpnt_spacing = (self.track_length / N) if (self.track_length is not None and N > 0) else 0.1
-        dyn_runway = max(eff_runway, int((ego_speed * 0.8) / max(0.05, wpnt_spacing)))
+        dyn_runway = max(eff_runway, int((ego_speed * 0.6) / max(0.05, wpnt_spacing)))
 
         for offset in range(dyn_runway):
             idx = (cur_idx + offset) % N
@@ -634,7 +634,7 @@ class StateMachine(Node):
         cur_idx = self.get_closest_glb_wpnt_idx(self.cur_s if self.cur_s is not None else 0.0)
         if self.params.overtake_mode == "spliner":
             # Guardrail 1: Dynamic Track Feasibility Check (Absolute Safety Floor)
-            if not self._check_dynamic_track_feasibility(cur_idx, runway_wpnts=12, max_curv=0.65):
+            if not self._check_dynamic_track_feasibility(cur_idx, runway_wpnts=8, max_curv=0.65):
                 return False
 
             # Guardrail 2: Sector Gating (Static ot_sectors is strictly authoritative!)
@@ -704,7 +704,7 @@ class StateMachine(Node):
                 return False
 
         # Dynamic curvature feasibility across the runway
-        if not self._check_dynamic_track_feasibility(cur_idx, runway_wpnts=12, max_curv=0.65):
+        if not self._check_dynamic_track_feasibility(cur_idx, runway_wpnts=8, max_curv=0.65):
             return False
 
         # 3. Must be within the decisive passing window
@@ -717,9 +717,9 @@ class StateMachine(Node):
         opp_speed = 0.0
         is_static = False
         horizon_m = getattr(self.params, 'gb_horizon_m', 4.5)
-        # Adapt horizon to track length so that on short indoor tracks (< 30m),
-        # passing is not triggered an entire quarter-lap early!
-        eff_horizon = min(horizon_m, max(2.5, 0.16 * self.track_length)) if (self.track_length and self.track_length > 0) else horizon_m
+        # Adapt horizon to track length: ensure sufficient runway for pre_apex evasion ramp (~4.0m)
+        # while preventing triggering an entire quarter-lap early on tiny tracks.
+        eff_horizon = min(horizon_m, max(3.8, 0.25 * self.track_length)) if (self.track_length and self.track_length > 0) else horizon_m
 
         for obs in self.obstacles:
             half_track = self.track_length / 2.0
@@ -729,7 +729,7 @@ class StateMachine(Node):
 
             # Static obstacles can be passed within eff_horizon down through alongside (-2.5m)
             # Moving opponents use the tactical slipstream window (0.40m to 3.60m)
-            max_gap = max(2.50, min(eff_horizon, 4.50)) if obs_is_static else min(3.60, eff_horizon)
+            max_gap = max(3.50, min(eff_horizon, 4.50)) if obs_is_static else min(3.60, eff_horizon)
             min_gap = -2.50 if obs_is_static else 0.40
             if min_gap <= s_rel <= max_gap:
                 obs_size = getattr(obs, 'size', 0.0)

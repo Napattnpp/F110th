@@ -33,7 +33,8 @@ vesc_to_odom_node:
     base_frame: base_link
     publish_tf: false
     # "servo": uses servo command to calc angular velocity, "imu": uses raw IMU yaw, "none": no heading
-    heading_source: servo
+    # Use "none" to decouple steering servo commands from EKF yaw estimation, eliminating positive-feedback steering wobbles
+    heading_source: none
     # car wheelbase is about 29.5cm
     wheelbase: 0.300
 
@@ -49,7 +50,7 @@ throttle_interpolator:
     servo_output_topic: commands/servo/position
 
     # servo smoother - limits acceleration and smooths anything above limit
-    max_acceleration: 6.0 # meters/second^2 (crisp, responsive throttle ramp)
+    max_acceleration: 2.0 # meters/second^2 (limits acceleration to prevent wheel spin / slipping on smooth floors)
     watchdog_timeout: 0.1 # seconds (cuts power immediately when joystick released)
     throttle_smoother_rate: 75.0 # messages/sec
     # servo smoother - limits rotation speed and smooths anything above limit

@@ -48,6 +48,7 @@ class MockRobustSpliner:
         self.prediction_mode = "curvature_aware"
         self.multi_obs_safety_margin = 0.25
         self.last_target_obs_id = None
+        self.max_static_evasion_speed = 3.5
         self.fixed_pred_time = 0.20
         self.kd_obs_pred = 1.0
         self.lookahead_min = 4.0
@@ -303,9 +304,19 @@ def test_before_turn_corridor_selection_on_yee2():
     from frenet_conversion.frenet_converter import FrenetConverter
 
     spliner = MockRobustSpliner()
-    json_path = '/home/napat/F110th/assets/maps/yee2/waypoints/global_waypoints.json'
-    if not os.path.exists(json_path):
-        json_path = os.path.abspath(os.path.join(os.path.dirname(__file__), '../../../../assets/maps/yee2/waypoints/global_waypoints.json'))
+    json_path = None
+    for candidate in [
+        os.path.abspath(os.path.join(os.path.dirname(__file__), '../../../../assets/maps/yeeyee2/waypoints/global_waypoints.json')),
+        os.path.abspath(os.path.join(os.path.dirname(__file__), '../../../../assets/maps/yee2/waypoints/global_waypoints.json')),
+        '/home/jetson/F110th/assets/maps/yeeyee2/waypoints/global_waypoints.json',
+        '/home/napat/F110th/assets/maps/yee2/waypoints/global_waypoints.json'
+    ]:
+        if os.path.exists(candidate):
+            json_path = candidate
+            break
+
+    if json_path is None or not os.path.exists(json_path):
+        pytest.skip("yeeyee2 map assets not found")
 
     with open(json_path) as f:
         d = json.load(f)
@@ -375,6 +386,62 @@ def test_before_turn_corridor_selection_on_yee2():
     assert wpnts_out.ot_side == "right", f"Planner must select 'right' (inside track), got '{wpnts_out.ot_side}'"
 
 
+def test_iamdone_straight_corridor_and_speed():
+    """Verify that on the iamdone high-speed bottom straight (where user sits on the left outside wall),
+    the planner selects the open right side (inside track) and caps velocity to prevent sliding on slick floor.
+    """
+    spliner = MockRobustSpliner()
+    # Emulate iamdone bottom straight (s=11m to s=17m)
+    # Left wall (South, spectator side): d_left = 1.30m
+    # Right wall (North, inner island): d_right = -0.75m
+    # Raceline speed: 5.0 m/s
+    wpnts = []
+    for i in range(250):
+        w = Wpnt()
+        w.s_m = i * 0.1
+        w.vx_mps = 5.05
+        w.kappa_radpm = 0.02
+        w.d_left = 1.30
+        w.d_right = -0.75
+        wpnts.append(w)
+
+    spliner.gb_wpnts = wpnts
+    spliner.gb_max_idx = len(wpnts)
+    spliner.gb_max_s = wpnts[-1].s_m
+    spliner.gb_s_arr = np.array([w.s_m for w in wpnts])
+
+    # Obstacle placed on raceline with slight left bias (towards outer wall / spectator)
+    obs = Obstacle()
+    obs.s_center = 14.0
+    obs.s_start = 13.85
+    obs.s_end = 14.15
+    obs.d_center = 0.05
+    obs.d_left = 0.20
+    obs.d_right = -0.10
+    obs.size = 0.30
+    obs.vs = 0.0
+    obs.is_static = True
+
+    obs_arr = ObstacleArray()
+    obs_arr.obstacles = [obs]
+    spliner.cur_s = 10.5
+    spliner.cur_d = 0.0
+    spliner.cur_vs = 4.5
+
+    wpnts_out, mrks_out = spliner.do_spline(obs_arr, spliner.gb_wpnts)
+    assert len(wpnts_out.wpnts) > 0, "Avoidance spline must be generated"
+    # MUST pick right (inside track corridor), NEVER left (wall / spectator side)
+    assert wpnts_out.ot_side == "right", f"Planner must select 'right' away from outer wall, got '{wpnts_out.ot_side}'"
+
+    # Verify all lateral offsets are on the right side (d <= 0)
+    for w in wpnts_out.wpnts:
+        assert w.d_m <= 0.001, f"Trajectory breached into left/wall corridor: d_m={w.d_m}"
+
+    # Verify evasion speeds are safely capped for tire grip on slick floor
+    for w in wpnts_out.wpnts:
+        assert w.vx_mps <= 3.55, f"Evasion speed {w.vx_mps:.2f} m/s exceeded safe static evasion limit 3.50 m/s"
+
+
 if __name__ == '__main__':
     test_curvature_aware_prediction()
     test_curvature_constrained_velocity_profiling()
@@ -383,4 +450,5 @@ if __name__ == '__main__':
     test_predictive_frenet_intercept()
     test_non_uniform_waypoint_indexing()
     test_before_turn_corridor_selection_on_yee2()
+    test_iamdone_straight_corridor_and_speed()
     print("All overtaking robustness unit tests passed successfully!")
