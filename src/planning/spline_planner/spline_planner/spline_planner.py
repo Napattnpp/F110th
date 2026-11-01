@@ -532,17 +532,22 @@ class ObstacleSpliner(Node):
         min_passable_gap = 0.34  # Physical car width ~0.28m + safety buffer
 
         # Proportional Corridor Centering with Parallel Plateau Offset:
-        # In wide corridors, cap evasion offset to 0.24m to avoid excessive horizontal departure from the raceline.
-        # In narrow corridors (like lab tracks), center directly in the gap (gap * 0.40) without rigid floor.
+        # On wide tracks, expand evasion offset up to max_evasion_cap (0.50m) for safe clearance from obstacle.
+        # In narrow corridors (like lab tracks), clamp safely within available gap.
+        max_evasion_cap = getattr(self, 'max_evasion_offset', 0.50)
+        min_evasion_floor = getattr(self, 'evasion_dist', 0.32)
+
         if left_gap >= nominal_safe_space:
-            evasion_offset_left = min(max(self.evasion_dist, left_gap * 0.40), min(0.24, left_gap - self.spline_bound_mindist))
+            evasion_offset_left = min(max(min_evasion_floor, left_gap * 0.40), max(min_evasion_floor, left_gap - self.spline_bound_mindist))
+            evasion_offset_left = min(max_evasion_cap, evasion_offset_left)
         else:
-            evasion_offset_left = max(0.18, min(0.24, left_gap * 0.50))
+            evasion_offset_left = max(0.18, min(max_evasion_cap, left_gap * 0.50))
 
         if right_gap >= nominal_safe_space:
-            evasion_offset_right = min(max(self.evasion_dist, right_gap * 0.40), min(0.24, right_gap - self.spline_bound_mindist))
+            evasion_offset_right = min(max(min_evasion_floor, right_gap * 0.40), max(min_evasion_floor, right_gap - self.spline_bound_mindist))
+            evasion_offset_right = min(max_evasion_cap, evasion_offset_right)
         else:
-            evasion_offset_right = max(0.18, min(0.24, right_gap * 0.50))
+            evasion_offset_right = max(0.18, min(max_evasion_cap, right_gap * 0.50))
 
         candidate_d_apex_left = obstacle.d_left + evasion_offset_left
         candidate_d_apex_right = obstacle.d_right - evasion_offset_right
@@ -726,19 +731,23 @@ class ObstacleSpliner(Node):
 
             for cand_side in candidate_sides:
                 # Compute apex distance for this candidate side with corridor centering
+                max_evasion_cap = getattr(self, 'max_evasion_offset', 0.50)
+                min_evasion_floor = getattr(self, 'evasion_dist', 0.32)
                 if cand_side == "right":
                     right_gap = abs(gb_wpnts[gb_idxs[0]].d_right) + closest_obs.d_right
                     if right_gap >= self.evasion_dist + self.spline_bound_mindist:
-                        evasion_offset = min(max(self.evasion_dist, right_gap * 0.40), min(0.24, right_gap - self.spline_bound_mindist))
+                        evasion_offset = min(max(min_evasion_floor, right_gap * 0.40), max(min_evasion_floor, right_gap - self.spline_bound_mindist))
+                        evasion_offset = min(max_evasion_cap, evasion_offset)
                     else:
-                        evasion_offset = max(0.18, min(0.24, right_gap * 0.50))
+                        evasion_offset = max(0.18, min(max_evasion_cap, right_gap * 0.50))
                     cand_d_apex = closest_obs.d_right - evasion_offset
                 else:
                     left_gap = gb_wpnts[gb_idxs[0]].d_left - closest_obs.d_left
                     if left_gap >= self.evasion_dist + self.spline_bound_mindist:
-                        evasion_offset = min(max(self.evasion_dist, left_gap * 0.40), min(0.24, left_gap - self.spline_bound_mindist))
+                        evasion_offset = min(max(min_evasion_floor, left_gap * 0.40), max(min_evasion_floor, left_gap - self.spline_bound_mindist))
+                        evasion_offset = min(max_evasion_cap, evasion_offset)
                     else:
-                        evasion_offset = max(0.18, min(0.24, left_gap * 0.50))
+                        evasion_offset = max(0.18, min(max_evasion_cap, left_gap * 0.50))
                     cand_d_apex = closest_obs.d_left + evasion_offset
 
                 # Form 9 control points along the evasion trajectory (Trapezoidal Parallel Plateau):
@@ -857,6 +866,16 @@ class ObstacleSpliner(Node):
                     cost = 1.5 * cand_curv + (0.30 / max(min_clr, 0.05)) + 0.2 * abs(cand_d_apex) - 1.0 * min_clr
                     if cand_side == more_space:
                         cost -= 1.0  # Dominant priority bonus for the side with physically larger track clearance
+
+                    # Corner-Apex Dynamic Bias: Passing on the inside of an upcoming corner follows natural turn geometry
+                    # and avoids centrifugal drift toward the outside retaining barrier.
+                    if abs(avg_curv) > 0.15:
+                        avg_signed_curv = float(np.mean(kappas[:10])) if len(kappas) > 0 else 0.0
+                        inside_side = "left" if avg_signed_curv > 0.0 else "right"
+                        if cand_side == inside_side:
+                            cost -= 0.60  # Bonus for natural corner inside line
+                        else:
+                            cost += 0.60  # Penalty for fighting centrifugal force toward outside barrier
                 except Exception:
                     cost = 100.0
 
@@ -918,15 +937,18 @@ class ObstacleSpliner(Node):
                 # Check if raceline is in a genuine track corner (avoidance spline curvature is constrained by v_lat_limits)
                 is_corner = abs(gb_wpnts[gb_wpnt_i].kappa_radpm) >= corner_thresh
                 
-                if is_corner:
+                if is_obs_static:
+                    # When evading a stationary obstacle: strictly cap speed to preserve tire grip for steering evasion
+                    max_static_v = getattr(self, 'max_static_evasion_speed', 3.5)
+                    if is_corner:
+                        # Extra grip margin in cornering evasion: scale down ceiling by 15% to prevent understeer slide
+                        v_target = min(v_raceline, v_lat_limits[i], max_static_v * 0.85)
+                    else:
+                        v_target = min(v_raceline, v_lat_limits[i], max_static_v)
+                elif is_corner:
                     # In corners / braking zones / apexes: Zero acceleration boost!
                     # Strictly adhere to physical tire grip limit to prevent understeer wall collisions
                     v_target = min(v_raceline, v_lat_limits[i])
-                elif is_obs_static:
-                    # When evading a stationary obstacle: maintain steady raceline speed or cap at safe evasion speed
-                    # Never apply speed boost, preserving tire traction for steering evasion on slick floors
-                    max_static_v = getattr(self, 'max_static_evasion_speed', 3.5)
-                    v_target = min(v_raceline, v_lat_limits[i], max_static_v)
                 else:
                     # On straightaways / gentle sweeps: Apply safe passing boost and positive delta-v floor
                     v_boosted = v_raceline * speed_boost

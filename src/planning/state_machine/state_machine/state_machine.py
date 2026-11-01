@@ -604,16 +604,19 @@ class StateMachine(Node):
         # Moving racecars at 4-6 m/s need max_curv <= 0.65 rad/m to prevent high-speed slide
         # Stationary obstacle avoidance scales smoothly with speed-dependent lateral grip (up to 1.40 rad/m)
         if self._is_primary_obstacle_static or ego_speed < 2.5:
-            eff_max_curv = max(max_curv, min(1.40, 7.5 / (ego_speed**1.5 + 0.5)))
-            eff_runway = min(runway_wpnts, 6)
+            # Evasion speed through corners is strictly capped by spline speed profiler
+            v_eval = min(ego_speed, 3.0)
+            eff_max_curv = max(max_curv, min(1.40, 7.5 / (v_eval**1.5 + 0.5)))
+            eff_runway = min(runway_wpnts, 8)
             eff_min_width = 0.80  # Allow compact lab track corridors (car width 0.28m + obs ~0.30m)
+            wpnt_spacing = (self.track_length / N) if (self.track_length is not None and N > 0) else 0.1
+            dyn_runway = min(12, max(eff_runway, int((v_eval * 0.4) / max(0.05, wpnt_spacing))))
         else:
             eff_max_curv = max_curv
             eff_runway = runway_wpnts
             eff_min_width = 1.20
-
-        wpnt_spacing = (self.track_length / N) if (self.track_length is not None and N > 0) else 0.1
-        dyn_runway = max(eff_runway, int((ego_speed * 0.6) / max(0.05, wpnt_spacing)))
+            wpnt_spacing = (self.track_length / N) if (self.track_length is not None and N > 0) else 0.1
+            dyn_runway = max(eff_runway, int((ego_speed * 0.6) / max(0.05, wpnt_spacing)))
 
         for offset in range(dyn_runway):
             idx = (cur_idx + offset) % N
@@ -634,7 +637,9 @@ class StateMachine(Node):
         cur_idx = self.get_closest_glb_wpnt_idx(self.cur_s if self.cur_s is not None else 0.0)
         if self.params.overtake_mode == "spliner":
             # Guardrail 1: Dynamic Track Feasibility Check (Absolute Safety Floor)
-            if not self._check_dynamic_track_feasibility(cur_idx, runway_wpnts=8, max_curv=0.65):
+            # Static obstacles with verified valid avoidance splines bypass raceline curvature lockout
+            is_static_bypass = self._is_primary_obstacle_static and self._check_availability_splini_wpts
+            if not is_static_bypass and not self._check_dynamic_track_feasibility(cur_idx, runway_wpnts=8, max_curv=0.65):
                 return False
 
             # Guardrail 2: Sector Gating (Static ot_sectors is strictly authoritative!)
@@ -704,8 +709,11 @@ class StateMachine(Node):
                 return False
 
         # Dynamic curvature feasibility across the runway
-        if not self._check_dynamic_track_feasibility(cur_idx, runway_wpnts=8, max_curv=0.65):
-            return False
+        # Static obstacles with a verified collision-free spline bypass raceline curvature lockout
+        is_static_spline_ready = (is_any_obs_static or self._is_primary_obstacle_static) and self._check_availability_splini_wpts and self._check_ofree
+        if not is_static_spline_ready:
+            if not self._check_dynamic_track_feasibility(cur_idx, runway_wpnts=8, max_curv=0.65):
+                return False
 
         # 3. Must be within the decisive passing window
         # For static obstacles: initiate early (up to gb_horizon_m, default 4.5m) to avoid deceleration lag

@@ -291,13 +291,23 @@ class MAP_Controller:
 
         raw_cmd = opp_speed - p_value - i_value - d_value
 
-        # Static Obstacle Continuous Momentum:
+        # Static Obstacle Continuous Momentum & Stand-off Safety:
         # Stationary obstacles require approach momentum to smoothly initiate and execute evasion corridors.
-        # Preserve a controlled forward momentum (0.80 - 1.20 m/s) so the vehicle never dead-stops side by side.
+        # However, if ego closes within unsafe standoff buffer (gap <= 0.80m), ego must halt to avoid collision.
         is_opp_static = bool(self.opponent[3]) or (opp_speed < 0.5)
         if is_opp_static:
-            min_crawl = float(np.clip(0.85 + 0.35 * max(0.0, self.gap_actual - 0.65), 0.85, 1.40))
-            self.trailing_command = float(np.clip(raw_cmd, min_crawl, surge_speed))
+            if self.gap_actual <= 0.80:
+                # Stand-off emergency halt: Never ram a stationary obstacle
+                self.trailing_command = 0.0
+            elif self.gap_actual <= 1.30:
+                # Controlled taper down to stop buffer (smooth deceleration: 0.0 at 0.80m -> 0.60 m/s at 1.30m)
+                taper = (self.gap_actual - 0.80) / (1.30 - 0.80)
+                min_crawl = float(0.60 * taper)
+                self.trailing_command = float(np.clip(raw_cmd, min_crawl, surge_speed))
+            else:
+                # Adequate clearance: maintain forward approach momentum (0.60 - 1.40 m/s)
+                min_crawl = float(np.clip(0.60 + 0.35 * (self.gap_actual - 1.30), 0.60, 1.40))
+                self.trailing_command = float(np.clip(raw_cmd, min_crawl, surge_speed))
         else:
             self.trailing_command = float(np.clip(raw_cmd, 0, surge_speed))
 
