@@ -13,7 +13,8 @@ def test_turn_entry_obstacle_diagnostics():
     spliner = MockRobustSpliner()
     
     # Load iamdone waypoints
-    map_path = "/home/napat/F110th/assets/maps/iamdone/waypoints/global_waypoints.json"
+    repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "../../../.."))
+    map_path = os.path.join(repo_root, "assets/maps/iamdone/waypoints/global_waypoints.json")
     assert os.path.exists(map_path), f"Map not found at {map_path}"
     
     with open(map_path) as f:
@@ -105,3 +106,4 @@ def test_turn_entry_obstacle_diagnostics():
 
 if __name__ == '__main__':
     test_turn_entry_obstacle_diagnostics()
+

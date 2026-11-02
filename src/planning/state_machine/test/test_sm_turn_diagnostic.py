@@ -3,7 +3,9 @@ import sys
 import json
 import numpy as np
 from types import SimpleNamespace
-sys.path.append('/home/napat/F110th/src/planning/spline_planner/test')
+
+repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "../../../.."))
+sys.path.append(os.path.join(repo_root, "src/planning/spline_planner/test"))
 from state_machine.state_machine import StateMachine
 from state_machine.state_types import StateType, TopLevelMode
 from spline_planner.spline_planner import ObstacleSpliner
@@ -66,7 +68,7 @@ class StandaloneSM:
         return MockClock()
 
 def run_diagnostic():
-    map_path = "/home/napat/F110th/assets/maps/iamdone/waypoints/global_waypoints.json"
+    map_path = os.path.join(repo_root, "assets/maps/iamdone/waypoints/global_waypoints.json")
     with open(map_path) as f:
         d = json.load(f)
     sp_wpnts = d["global_traj_wpnts_sp"]["wpnts"]
