@@ -48,6 +48,7 @@ class RacingPerformanceEvaluator(Node):
         self.state_history = []  # (timestamp, state)
         self.lap_times = []      # list of lap times in seconds
         self.completed_laps = 0
+        self.lateral_errors = [] # lateral error d (in meters) while in GB_TRACK
 
         # Safety & Collision tracking
         self.min_scan_dist = float('inf')
@@ -110,6 +111,10 @@ class RacingPerformanceEvaluator(Node):
     def sample_telemetry(self):
         t = time.time()
         self.state_history.append((t, self.current_state))
+
+        # Record raceline tracking error while in nominal GB_TRACK driving
+        if self.current_state == "GB_TRACK" and abs(self.current_v) > 0.4:
+            self.lateral_errors.append(self.current_d)
 
         # Check for state transitions
         if self.current_state != self.last_state:
@@ -213,6 +218,23 @@ def run_evaluation(target_laps=4, max_duration=60.0):
         print(f"  • Pass Success Rate:           {success_rate:.1f}%")
         if node.overtake_durations:
             print(f"  • Avg Pass Maneuver Duration:  {np.mean(node.overtake_durations):.2f} s (Min: {np.min(node.overtake_durations):.2f}s, Max: {np.max(node.overtake_durations):.2f}s)")
+
+        # 5. Raceline Tracking Accuracy
+        print("\n--- 5. RACELINE TRACKING ACCURACY (GB_TRACK Mode) ---")
+        if node.lateral_errors:
+            errors_cm = np.array(node.lateral_errors) * 100.0
+            rmse_cm = float(np.sqrt(np.mean(errors_cm ** 2)))
+            mae_cm = float(np.mean(np.abs(errors_cm)))
+            max_cm = float(np.max(np.abs(errors_cm)))
+            std_cm = float(np.std(errors_cm))
+            status = "✅ PINPOINT (< 8cm)" if rmse_cm < 8.0 else ("⚠️ ACCEPTABLE (< 15cm)" if rmse_cm < 15.0 else "❌ POOR TRACKING (>= 15cm)")
+            print(f"  • Lateral Tracking RMSE:       {rmse_cm:5.2f} cm  {status}")
+            print(f"  • Mean Absolute Error (MAE):   {mae_cm:5.2f} cm")
+            print(f"  • Peak Lateral Deviation:      {max_cm:5.2f} cm")
+            print(f"  • Error Dispersion (σ):        ±{std_cm:5.2f} cm")
+            print(f"  • Evaluated Samples:           {len(node.lateral_errors)}")
+        else:
+            print("  • No GB_TRACK telemetry samples recorded.")
         print("=" * 80 + "\n")
 
         node.destroy_node()

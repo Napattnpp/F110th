@@ -66,7 +66,10 @@ RUN apt-get update && apt-get install -y \
     && rm -rf /var/lib/apt/lists/*
 
 # Install additional Python packages
-RUN python3 -m pip install uv && python3 -m uv pip install --system smbus2 transforms3d tqdm "numpy<2" scikit-image trajectory-planning-helpers casadi==3.6.3 scikit-learn filterpy numba pandas matplotlib pynput quadprog==0.1.11 git+https://github.com/f1tenth/f1tenth_gym.git@dev-humble
+COPY src/f1tenth_gym_ros/f1tenth_gym /opt/f1tenth_gym
+RUN python3 -m pip install uv && \
+    python3 -m uv pip install --system smbus2 transforms3d tqdm "numpy<2" scikit-image trajectory-planning-helpers casadi==3.6.3 scikit-learn filterpy numba pandas matplotlib pynput quadprog==0.1.11 && \
+    python3 -m uv pip install --system --editable /opt/f1tenth_gym
 
 # 5. Micro ROS (general image only)
 SHELL ["/bin/bash", "-c"]

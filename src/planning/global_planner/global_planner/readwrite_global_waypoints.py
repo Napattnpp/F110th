@@ -150,6 +150,78 @@ def _repair_markers(markers: MarkerArray, wpnts: WpntArray, color_rgb=(0.0, 0.85
     return rebuilt
 
 
+def _ensure_centerline_velocity_profile(
+    centerline_waypoints: WpntArray,
+    max_speed: float = 3.8,
+    min_speed: float = 1.4,
+    a_lat_max: float = 4.5,
+    a_lon_acc: float = 2.5,
+    a_lon_dec: float = 3.5
+) -> WpntArray:
+    """Computes a smooth curvature-limited, forward-backward acceleration-bounded velocity
+
+    profile for centerline waypoints if unprofiled (all vx == 2.0 or <= 0.1).
+    """
+    if not hasattr(centerline_waypoints, 'wpnts') or len(centerline_waypoints.wpnts) < 3:
+        return centerline_waypoints
+
+    speeds = [w.vx_mps for w in centerline_waypoints.wpnts]
+    unique_speeds = set(np.round(speeds, 2))
+    # If there is already a realistic, non-flat velocity profile, keep it
+    if len(unique_speeds) > 3 and not (len(unique_speeds) == 1 and 2.0 in unique_speeds):
+        return centerline_waypoints
+
+    x = np.array([w.x_m for w in centerline_waypoints.wpnts])
+    y = np.array([w.y_m for w in centerline_waypoints.wpnts])
+    n = len(x)
+
+    # Segment lengths (closed loop)
+    ds = np.hypot(np.diff(np.append(x, x[0])), np.diff(np.append(y, y[0])))
+    ds = np.maximum(ds, 0.01)
+
+    # Monotonic s_m vector
+    s_cum = np.insert(np.cumsum(ds[:-1]), 0, 0.0)
+
+    # Curvature calculation using 2nd order periodic difference
+    xp = np.pad(x, 2, mode='wrap')
+    yp = np.pad(y, 2, mode='wrap')
+    dx = np.gradient(xp)[2:-2]
+    dy = np.gradient(yp)[2:-2]
+    ddx = np.gradient(dx)
+    ddy = np.gradient(dy)
+    curv = np.abs(dx * ddy - dy * ddx) / ((dx**2 + dy**2)**1.5 + 1e-6)
+
+    # Heading (psi) calculation
+    psi = np.arctan2(dy, dx)
+
+    # 1. Lateral acceleration / curvature ceiling
+    v_corner = np.sqrt(a_lat_max / np.maximum(curv, 1e-4))
+    v_prof = np.clip(v_corner, min_speed, max_speed)
+
+    # 2. Backward pass (braking limits: v[i]^2 <= v[next]^2 + 2 * a_dec * ds[i])
+    for _ in range(2):
+        for i in range(n - 1, -1, -1):
+            next_i = (i + 1) % n
+            v_prof[i] = min(v_prof[i], float(np.sqrt(v_prof[next_i]**2 + 2.0 * a_lon_dec * ds[i])))
+
+    # 3. Forward pass (acceleration limits: v[next]^2 <= v[i]^2 + 2 * a_acc * ds[i])
+    for _ in range(2):
+        for i in range(n):
+            next_i = (i + 1) % n
+            v_prof[next_i] = min(v_prof[next_i], float(np.sqrt(v_prof[i]**2 + 2.0 * a_lon_acc * ds[i])))
+
+    # Assign to waypoints
+    for i, w in enumerate(centerline_waypoints.wpnts):
+        w.s_m = float(s_cum[i])
+        w.psi_rad = float(psi[i])
+        w.kappa_radpm = float(curv[i])
+        w.vx_mps = float(v_prof[i])
+        next_i = (i + 1) % n
+        w.ax_mps2 = float((v_prof[next_i]**2 - v_prof[i]**2) / (2.0 * ds[i]))
+
+    return centerline_waypoints
+
+
 def read_global_waypoints(map_dir: str) -> Tuple[
     String, Float32, MarkerArray, WpntArray, MarkerArray, WpntArray, MarkerArray, WpntArray, MarkerArray
 ]:
@@ -227,9 +299,12 @@ def read_global_waypoints(map_dir: str) -> Tuple[
                         w.d_left = float(np.interp(w.s_m, cl_s, cl_dl))
                         w.d_right = float(np.interp(w.s_m, cl_s, cl_dr))
 
+    # Ensure centerline has a realistic, curvature-bounded velocity profile
+    centerline_waypoints = _ensure_centerline_velocity_profile(centerline_waypoints)
+
     global_traj_markers_iqp = _repair_markers(global_traj_markers_iqp, global_traj_wpnts_iqp, color_rgb=(0.0, 0.85, 1.0))
     global_traj_markers_sp = _repair_markers(global_traj_markers_sp, global_traj_wpnts_sp, color_rgb=(1.0, 0.85, 0.0))
-    centerline_markers = _repair_markers(centerline_markers, centerline_waypoints, color_rgb=(0.5, 0.5, 0.5))
+    centerline_markers = _repair_markers(centerline_markers, centerline_waypoints, color_rgb=(0.2, 0.9, 0.2))
 
     for ma in [centerline_markers, global_traj_markers_iqp, global_traj_markers_sp, trackbounds_markers]:
         for m in ma.markers:

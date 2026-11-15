@@ -141,10 +141,28 @@ class F110Simulator:
         self._collision_body_dx, self._collision_body_dy = self._compute_collision_body_offset(
             self.vehicle_params, self.model
         )
+        # Scenario actors use [x, y, yaw, length, width] in simulator map coordinates.
+        self.virtual_obstacles = np.empty((0, 5), dtype=np.float64)
 
     # ---------------------------------------------------------------------
     # Public API
     # ---------------------------------------------------------------------
+    def set_virtual_obstacles(self, obstacles: np.ndarray) -> None:
+        """Replace scenario actors used by simulated LiDAR and collision checks.
+
+        Each row is [x, y, yaw, length, width] in map coordinates. The bridge
+        owns actor updates; this simulator owns ray casting and collision response.
+        """
+        values = np.asarray(obstacles, dtype=np.float64)
+        if values.size == 0:
+            self.virtual_obstacles = np.empty((0, 5), dtype=np.float64)
+            return
+        if values.ndim != 2 or values.shape[1] != 5:
+            raise ValueError("virtual obstacles must have shape (N, 5)")
+        if not np.all(np.isfinite(values)) or np.any(values[:, 3:5] <= 0.0):
+            raise ValueError("virtual obstacle poses must be finite with positive dimensions")
+        self.virtual_obstacles = np.ascontiguousarray(values)
+
     def set_map(self, track: Track, map_scale: float = 1.0) -> None:
         """Set or update the track used for simulation.
 
@@ -519,11 +537,14 @@ class F110Simulator:
             pose = self.state.poses[agent_idx]
             scan_pose = self._lidar_pose_from_base(pose)
 
-            # Get noise-free scan for collision detection
+            # Get a noise-free map scan, then add scenario actors before collision checks.
             scan_clean = simulator.scan(scan_pose, rng=None)
             cache = self.scan_cache[agent_idx]
+            for actor in self.virtual_obstacles:
+                actor_vertices = get_vertices(actor[:3], actor[3], actor[4])
+                scan_clean = ray_cast(scan_pose.astype(np.float64), scan_clean, cache.angles, actor_vertices)
 
-            # Wall collision: TTC on the wall-only scan (always)
+            # Stop on contact with map walls or scenario actors using the same body-clearance check.
             ttc = scan_clean - cache.side_distances
             coll_mask = ttc <= self.ttc_threshold
             if np.any(coll_mask):

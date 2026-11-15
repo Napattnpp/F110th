@@ -104,7 +104,7 @@ class ObstacleSpliner(Node):
         self.spline_bound_mindist = 0.18
         self.fixed_pred_time = 0.15
         self.kd_obs_pred = 1.0
-        self.ot_side_switch_cur_d_thresh = 0.60
+        self.ot_side_switch_cur_d_thresh = 0.15
         self.spline_max_alat = 6.5
         self.spline_abrake_max = 5.0
         self.spline_aaccel_max = 4.0
@@ -557,15 +557,23 @@ class ObstacleSpliner(Node):
         # where the track is open, rather than squeezing into the narrow margin between obstacle and wall!
         obs_d_center = getattr(obstacle, 'd_center', 0.0)
 
-        # 1. If only right has safe room
+        # 1. Physical Space Dominance:
+        # If one side has significantly more drivable track room (>= 0.15m advantage) and meets minimum passable width,
+        # ALWAYS prioritize the wider, safer side rather than squeezing between obstacle and outer wall!
+        if right_gap >= left_gap + 0.15 and right_gap >= min_passable_gap:
+            return "right", candidate_d_apex_right
+        elif left_gap >= right_gap + 0.15 and left_gap >= min_passable_gap:
+            return "left", candidate_d_apex_left
+
+        # 2. If only right has safe room
         if right_gap >= nominal_safe_space and left_gap < nominal_safe_space:
             return "right", candidate_d_apex_right
 
-        # 2. If only left has safe room
+        # 3. If only left has safe room
         elif left_gap >= nominal_safe_space and right_gap < nominal_safe_space:
             return "left", candidate_d_apex_left
 
-        # 3. If neither side meets nominal clearance: check if either side is physically passable (narrow track mode)
+        # 4. If neither side meets nominal clearance: check if either side is physically passable (narrow track mode)
         elif left_gap < nominal_safe_space and right_gap < nominal_safe_space:
             if max(left_gap, right_gap) >= min_passable_gap:
                 if left_gap >= right_gap:
@@ -580,8 +588,7 @@ class ObstacleSpliner(Node):
                     )
                 return "", 0.0
 
-        # 4. Both sides have sufficient clearance:
-        # If obstacle is clearly shifted to one side (|obs_d_center| >= 0.02m), pass on the OPEN side!
+        # 5. Both sides have similar clearance: use obstacle lateral placement bias
         elif obs_d_center >= 0.02 and right_gap >= nominal_safe_space:
             return "right", candidate_d_apex_right
         elif obs_d_center <= -0.02 and left_gap >= nominal_safe_space:
@@ -715,8 +722,9 @@ class ObstacleSpliner(Node):
                 if self.last_ot_side != "":
                     candidate_sides = [self.last_ot_side]
             else:
-                opposite_side = "right" if more_space == "left" else "left"
-                candidate_sides = [more_space, opposite_side]
+                preferred = self.last_ot_side if self.last_ot_side != "" else more_space
+                opposite_side = "right" if preferred == "left" else "left"
+                candidate_sides = [preferred, opposite_side]
 
             # Publish visualization marker for the apex reference point
             mrk = self.xy_to_point(
@@ -805,9 +813,9 @@ class ObstacleSpliner(Node):
                 s_cand_wrapped = s_cand % self.gb_max_s
 
                 # Feasibility Check A (Priority 2): Full-Horizon Track Boundary Clearance
-                # Adaptive margin: At crawl / low speed, reduce margin slightly (12cm) so vehicle can
-                # squeeze through narrow lab tracks and tight hairpins safely without artificial rejection.
-                eff_bound_mindist = self.spline_bound_mindist if v_ego_eff > 2.5 else max(0.12, self.spline_bound_mindist * 0.75)
+                # Smooth speed-adaptive margin: interpolates continuously without sudden step-function flip
+                speed_ratio = float(np.clip((v_ego_eff - 1.0) / 1.5, 0.0, 1.0))
+                eff_bound_mindist = float(self.spline_bound_mindist * (0.75 + 0.25 * speed_ratio))
                 spatially_feasible = True
                 for i in range(len(s_cand_wrapped)):
                     idx = self.get_closest_glb_wpnt_idx(s_cand_wrapped[i])

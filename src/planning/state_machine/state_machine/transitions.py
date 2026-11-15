@@ -28,6 +28,7 @@ def hierarchical_transition(state_machine: StateMachine) -> StateType:
             state_machine.top_level_mode = TopLevelMode.RECOVERY
             state_machine.recovery_start_time = state_machine.get_clock().now().nanoseconds * 1e-9
             state_machine.recovery_substate_start = state_machine.recovery_start_time
+            state_machine.recovery_attempt_count = 1
             state_machine._evaluate_recovery_steer_dir()
             return StateType.RECOVERY_STUCK
 
@@ -98,8 +99,12 @@ def recovery_transition(state_machine: StateMachine) -> StateType:
 
         # If front remains trapped against the barrier during ALIGN after 2.0s, re-engage reverse
         if substate_elapsed >= 2.0 and front_clear < 0.40:
-            state_machine.get_logger().warn(f"[RECOVERY] Front still obstructed ({front_clear:.2f}m < 0.40m). Re-engaging REVERSE.")
+            state_machine.recovery_attempt_count = getattr(state_machine, 'recovery_attempt_count', 1) + 1
+            state_machine.get_logger().warn(
+                f"[RECOVERY] Front still obstructed ({front_clear:.2f}m < 0.40m). Re-engaging REVERSE (Attempt #{state_machine.recovery_attempt_count})."
+            )
             state_machine.recovery_substate_start = now_sec
+            state_machine._evaluate_recovery_steer_dir()
             return StateType.RECOVERY_REVERSE
 
         if substate_elapsed >= p.recovery_align_time and ((heading_ok and front_safe) or substate_elapsed >= 3.0):
@@ -107,6 +112,7 @@ def recovery_transition(state_machine: StateMachine) -> StateType:
             if state_machine._check_localization_healthy:
                 state_machine.get_logger().info("[RECOVERY] Recovery sequence complete, front clear and vehicle aligned! Resuming NORMAL_RACING.")
                 state_machine.top_level_mode = TopLevelMode.NORMAL_RACING
+                state_machine.recovery_attempt_count = 0
                 state_machine.stuck_counter = 0
                 return StateType.GB_TRACK
             else:
@@ -256,8 +262,8 @@ def SpliniOvertakingTransition(state_machine: StateMachine) -> StateType:
         dwell_time = getattr(state_machine, 'state_dwell_time', 1.0)
         is_alongside = state_machine._check_alongside_obstacle
 
-        # 1. Primary Success Exit: Opponent is passed cleanly behind ego
-        if state_machine._check_opponent_behind and not is_alongside:
+        # 1. Primary Success Exit: Opponent is passed cleanly behind ego and path ahead is clear
+        if state_machine._check_opponent_behind and not is_alongside and state_machine._check_gbfree and not state_machine._check_enemy_in_front:
             state_machine.last_valid_avoidance_wpnts = None
             return StateType.GB_TRACK
 
@@ -280,7 +286,7 @@ def SpliniOvertakingTransition(state_machine: StateMachine) -> StateType:
         # CRITICAL: Never abort while physically alongside an obstacle OR executing a collision-free avoidance spline!
         if not in_ot_sector and not is_alongside and not spline_valid:
             state_machine.last_valid_avoidance_wpnts = None
-            return StateType.GB_TRACK if state_machine._check_gbfree else StateType.TRAILING
+            return StateType.GB_TRACK if (state_machine._check_gbfree and not state_machine._check_enemy_in_front) else StateType.TRAILING
 
         # 4. Minimum dwell time hysteresis: prevent high-frequency chatter during first 0.35s
         if dwell_time < 0.35 and (spline_valid or state_machine.last_valid_avoidance_wpnts is not None):
@@ -300,7 +306,7 @@ def SpliniOvertakingTransition(state_machine: StateMachine) -> StateType:
 
         if dwell_time > max_ot_time and not is_alongside:
             state_machine.last_valid_avoidance_wpnts = None
-            if state_machine._check_opponent_behind or state_machine._check_gbfree:
+            if (state_machine._check_opponent_behind or state_machine._check_gbfree) and not state_machine._check_enemy_in_front:
                 return StateType.GB_TRACK
             return StateType.TRAILING
 
@@ -308,7 +314,7 @@ def SpliniOvertakingTransition(state_machine: StateMachine) -> StateType:
         # Never abort to TRAILING while physically alongside an obstacle
         if not o_free and not is_alongside:
             state_machine.last_valid_avoidance_wpnts = None
-            if state_machine._check_opponent_behind or state_machine._check_gbfree:
+            if (state_machine._check_opponent_behind or state_machine._check_gbfree) and not state_machine._check_enemy_in_front:
                 return StateType.GB_TRACK
             return StateType.TRAILING
 
@@ -317,7 +323,7 @@ def SpliniOvertakingTransition(state_machine: StateMachine) -> StateType:
             return StateType.OVERTAKE
         else:
             state_machine.last_valid_avoidance_wpnts = None
-            if state_machine._check_opponent_behind or state_machine._check_gbfree:
+            if (state_machine._check_opponent_behind or state_machine._check_gbfree) and not state_machine._check_enemy_in_front:
                 return StateType.GB_TRACK
             return StateType.TRAILING
     else:

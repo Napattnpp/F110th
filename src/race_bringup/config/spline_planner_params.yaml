@@ -5,7 +5,7 @@ spline_planner:
     lookahead_min: 2.0                # [m] minimum spline lookahead
     lookahead_max: 4.5                # [m] maximum spline lookahead
     lookahead_kv: 0.35                # speed scaling for lookahead
-    ot_side_switch_cur_d_thresh: 0.55 # [m] lateral threshold preventing side switches when off-center
+    ot_side_switch_cur_d_thresh: 0.15 # [m] lateral threshold preventing side switches when off-center
     pre_apex_0: 4.0                   # [m] approach distance start point before apex (smoother entry)
     pre_apex_1: 2.5                   # [m] approach distance mid point before apex
     pre_apex_2: 1.2                   # [m] approach distance end point before apex

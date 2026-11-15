@@ -379,10 +379,34 @@ def _find_repo_root() -> Path:
     return Path.cwd()
 
 def main():
+    import argparse
+    parser = argparse.ArgumentParser(description="Particle Filter Tuning & Accuracy Benchmark")
+    parser.add_argument("--map", default="ifac_roboracer", help="Map name in assets/maps/ (default: ifac_roboracer)")
+    parser.add_argument("--particles", type=int, default=4000, help="Evaluation particle count (default: 4000)")
+    parser.add_argument("--squash", type=float, default=1.1, help="Squash factor (default: 1.1)")
+    args = parser.parse_args()
+
     repo_root = _find_repo_root()
-    map_yaml = repo_root / "assets" / "maps" / "ifac_roboracer" / "clean" / "ifac_roboracer.yaml"
-    raceline_csv = repo_root / "assets" / "maps" / "ifac_roboracer" / "waypoints" / "ifac_roboracer_raceline.csv"
+    map_yaml = repo_root / "assets" / "maps" / args.map / "clean" / f"{args.map}.yaml"
+    if not map_yaml.exists():
+        # Fallback to direct map yaml if clean/ doesn't exist
+        map_yaml = repo_root / "assets" / "maps" / args.map / f"{args.map}.yaml"
+
+    # Try finding raceline csv
+    raceline_csv = repo_root / "assets" / "maps" / args.map / "waypoints" / f"{args.map}_raceline.csv"
+    if not raceline_csv.exists():
+        # Fallback to generic raceline naming
+        candidates = list((repo_root / "assets" / "maps" / args.map / "waypoints").glob("*.csv"))
+        if candidates:
+            raceline_csv = candidates[0]
+        else:
+            raise FileNotFoundError(f"Raceline CSV not found for map {args.map}")
+
     output_dir = repo_root / "assets" / "maps_visualization"
+
+    print(f"\n[PF BENCHMARK] Initializing on Map: {args.map}")
+    print(f"[PF BENCHMARK] Map YAML: {map_yaml}")
+    print(f"[PF BENCHMARK] Raceline: {raceline_csv}")
 
     benchmarker = ParticleFilterBenchmarker(map_yaml, raceline_csv, output_dir)
 
@@ -393,21 +417,21 @@ def main():
     )
 
     res_cand_a = benchmarker.run_benchmark(
-        config_name="Config A (Default Arc)",
+        config_name="Config A (Moderate Arc)",
         num_particles=3000,
         motion_params={'disp_x': 0.06, 'disp_y': 0.03, 'disp_theta': 0.20, 'squash': 2.0}
     )
 
     res_tuned = benchmarker.run_benchmark(
         config_name="Config B (Optimized Arc)",
-        num_particles=4000,
+        num_particles=args.particles,
         motion_params={'disp_x': 0.035, 'disp_y': 0.018, 'disp_theta': 0.12, 'squash': 1.5}
     )
 
     res_fine = benchmarker.run_benchmark(
-        config_name="Config C (Fine-Tuned Arc)",
-        num_particles=4000,
-        motion_params={'disp_x': 0.015, 'disp_y': 0.008, 'disp_theta': 0.05, 'squash': 1.1}
+        config_name=f"Config C (Active Localize.yaml - {args.particles}p / {args.squash}squash)",
+        num_particles=args.particles,
+        motion_params={'disp_x': 0.015, 'disp_y': 0.008, 'disp_theta': 0.05, 'squash': args.squash}
     )
 
     benchmarker.generate_plots([res_baseline, res_cand_a, res_tuned, res_fine])

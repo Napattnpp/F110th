@@ -130,6 +130,7 @@ class StateMachine(Node):
         self.recovery_start_time = 0.0
         self.recovery_substate_start = 0.0
         self.recovery_steer_dir = 0.0  # +1.0 for left, -1.0 for right steer during reverse
+        self.recovery_attempt_count = 0  # Multi-attempt K-turn escalation counter
         self.stuck_counter = 0
         self.latest_scan = None
         self.scan_sub = self.create_subscription(LaserScan, '/scan', self.scan_cb, 10)
@@ -416,14 +417,18 @@ class StateMachine(Node):
         # If left wall is closer (left <= right), steer left (+1.0) while reversing
         # so the rear swings left and the front swings RIGHT into open space away from the left wall
         if mean_left <= mean_right:
-            self.recovery_steer_dir = 1.0
-        else:
-            self.recovery_steer_dir = -1.0
-        # so the rear swings left and the front swings RIGHT into open space away from the left wall
-        if mean_left <= mean_right:
             self.recovery_steer_dir = 1.0   # steer left -> front swings right away from wall
         else:
             self.recovery_steer_dir = -1.0  # steer right -> front swings left away from wall
+
+        # Multi-attempt K-turn alternation: if front remains trapped across repeated attempts,
+        # invert reverse steer direction on even attempts to oscillate out of corner traps
+        if getattr(self, 'recovery_attempt_count', 1) > 1 and (self.recovery_attempt_count % 2 == 0):
+            self.recovery_steer_dir = -self.recovery_steer_dir
+            self.get_logger().warn(
+                f"[RECOVERY] Multi-attempt escape #{self.recovery_attempt_count}: "
+                f"Inverting reverse steering direction to {self.recovery_steer_dir:+.1f} for K-turn clearance"
+            )
 
         self.get_logger().info(f"[RECOVERY] Side clearance - Left: {mean_left:.2f}m, Right: {mean_right:.2f}m -> Reverse steer dir: {self.recovery_steer_dir}")
 
@@ -528,6 +533,9 @@ class StateMachine(Node):
     def _check_opponent_behind(self) -> bool:
         """Returns True if the primary tracked obstacle is cleanly behind ego (pass completed)."""
         if not self.obstacles or self.cur_s is None or self.track_length is None:
+            return False
+        # Cannot declare pass complete if there is an obstacle blocking raceline ahead
+        if self._check_enemy_in_front or not self._check_gbfree:
             return False
         half_track = self.track_length / 2.0
         for obs in self.obstacles:
@@ -645,24 +653,29 @@ class StateMachine(Node):
             # Guardrail 2: Sector Gating (Static ot_sectors is strictly authoritative!)
             # Hairpins and chicanes marked with ot_flag: false must NEVER be bypassed!
             if hasattr(self, 'ot_sectors') and len(self.ot_sectors) > 0:
-                for sector in self.ot_sectors:
+                max_wp_idx = (len(self.glb_wpnts) - 1) if (hasattr(self, 'glb_wpnts') and self.glb_wpnts) else 0
+                for idx_s, sector in enumerate(self.ot_sectors):
                     if sector['ot_flag']:
-                        if sector['start'] <= sector['end']:
-                            if sector['start'] <= cur_idx <= (sector['end'] + 1):
+                        # Ensure the final sector extends to the end of the active trajectory if longer (e.g. Centerline)
+                        eff_end = max(sector['end'], max_wp_idx) if (idx_s == len(self.ot_sectors) - 1 and max_wp_idx > 0) else sector['end']
+                        if sector['start'] <= eff_end:
+                            if sector['start'] <= cur_idx <= (eff_end + 1):
                                 return True
                         else:  # Track finish line wrap-around
-                            if cur_idx >= sector['start'] or cur_idx <= (sector['end'] + 1):
+                            if cur_idx >= sector['start'] or cur_idx <= (eff_end + 1):
                                 return True
                 return False
             return True
 
-        for sector in (getattr(self, 'ot_sectors', []) or []):
+        max_wp_idx = (len(self.glb_wpnts) - 1) if (hasattr(self, 'glb_wpnts') and self.glb_wpnts) else 0
+        for idx_s, sector in enumerate(getattr(self, 'ot_sectors', []) or []):
             if sector['ot_flag']:
-                if sector['start'] <= sector['end']:
-                    if sector['start'] <= cur_idx <= (sector['end'] + 1):
+                eff_end = max(sector['end'], max_wp_idx) if (idx_s == len(self.ot_sectors) - 1 and max_wp_idx > 0) else sector['end']
+                if sector['start'] <= eff_end:
+                    if sector['start'] <= cur_idx <= (eff_end + 1):
                         return True
                 else:
-                    if cur_idx >= sector['start'] or cur_idx <= (sector['end'] + 1):
+                    if cur_idx >= sector['start'] or cur_idx <= (eff_end + 1):
                         return True
         return False
 
@@ -876,9 +889,9 @@ class StateMachine(Node):
 
     @property
     def _check_ftg(self) -> bool:
-        # If we have been standing still for 3 seconds inside TRAILING -> FTG
+        # This flag controls only the automatic low-speed TRAILING -> FTGONLY fallback.
         threshold = self.params.ftg_timer_sec * self.params.rate_hz
-        if self.params.ftg_disabled:
+        if not self.params.enable_ftg_on_trailing_stall:
             return False
         else:
             if self.state == StateType.TRAILING and self.cur_vs < self.params.ftg_threshold_speed:

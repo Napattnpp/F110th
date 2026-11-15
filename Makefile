@@ -8,7 +8,7 @@ ORIGINAL_XAUTHORITY := $(XAUTHORITY)
 -include .env
 export
 
-.PHONY: help setup bootstrap configure build up attach stop clean push prune tuner optimize start_line benchmark monitor profile init_map finish_map clean_map clean_web map_status map_pipeline hardware_check network_check
+.PHONY: help setup bootstrap configure build up attach stop clean push prune tuner optimize start_line benchmark monitor profile init_map finish_map clean_map clean_web map_status map_pipeline hardware_check network_check latency_check record evaluate pf_benchmark diagnose
 
 ifneq ($(wildcard /.dockerenv),)
     PYTHON := python3
@@ -200,11 +200,11 @@ finish_map: ## Save SLAM map and organize into 4-subfolder assets: make finish_m
 	fi
 
 ##@ 🏎️ Race Operations & Telemetry
-pitlane: ## Launch interactive 4-pane trackside tmux pitlane dashboard: make pitlane [MAP=ifac_roboracer] [SIM=false|true]
+pitlane: ## Launch interactive 4-pane trackside tmux pitlane dashboard: make pitlane [MAP=ifac_roboracer] [SIM=false|true] [TRAJ=iqp|sp|centerline]
 	@if [ -f /.dockerenv ] || [ "$$(uname -s)" = "Linux" ]; then \
-		bash scripts/race/pitlane_session.sh $(or $(MAP),ifac_roboracer) $(SIM); \
+		bash scripts/race/pitlane_session.sh "$(or $(MAP),ifac_roboracer)" "$(SIM)" "$(or $(TRAJ),minimum_curvature)"; \
 	else \
-		docker compose exec -e CYCLONEDDS_URI="file:///etc/cyclonedds.xml" -it -u $(USER) $(SERVICE) bash scripts/race/pitlane_session.sh $(or $(MAP),ifac_roboracer) $(SIM); \
+		docker compose exec -e CYCLONEDDS_URI="file:///etc/cyclonedds.xml" -it -u $(USER) $(SERVICE) bash scripts/race/pitlane_session.sh "$(or $(MAP),ifac_roboracer)" "$(SIM)" "$(or $(TRAJ),minimum_curvature)"; \
 	fi
 
 profile: ## View or switch active racecar profile: make profile [CAR=ORIN1|SIM]
@@ -240,3 +240,47 @@ monitor: ## Open Foxglove Studio / Web connected to live vehicle bridge (ws://lo
 benchmark: ## Run raceline benchmark comparison across tracks
 	@echo "Running Benchmarks using $(PYTHON)..."
 	@$(PYTHON) scripts/benchmarks/benchmark_optimizers.py
+
+latency_check: ## Measure live end-to-end transport latency and node loop rates: make latency_check [DURATION=30]
+	@echo "Profiling live system latency & loop rates..."
+	@if [ -f /.dockerenv ] || [ "$$(uname -s)" = "Linux" ]; then \
+		$(PYTHON) scripts/benchmarks/profile_latency.py $(if $(DURATION),--duration $(DURATION),); \
+	else \
+		docker compose exec -e CYCLONEDDS_URI="file:///etc/cyclonedds.xml" -it $(SERVICE) python3 scripts/benchmarks/profile_latency.py $(if $(DURATION),--duration $(DURATION),); \
+	fi
+
+evaluate: ## Run autonomous racing performance and raceline tracking evaluation: make evaluate [LAPS=4] [TIMEOUT=60]
+	@echo "Running Autonomous Racing Performance Evaluator..."
+	@if [ -f /.dockerenv ] || [ "$$(uname -s)" = "Linux" ]; then \
+		$(PYTHON) scripts/benchmarks/evaluate_racing_performance.py $(if $(LAPS),--laps $(LAPS),) $(if $(TIMEOUT),--timeout $(TIMEOUT),); \
+	else \
+		docker compose exec -e CYCLONEDDS_URI="file:///etc/cyclonedds.xml" -it $(SERVICE) python3 scripts/benchmarks/evaluate_racing_performance.py $(if $(LAPS),--laps $(LAPS),) $(if $(TIMEOUT),--timeout $(TIMEOUT),); \
+	fi
+
+diagnose: ## Run 40Hz SAT polygon collision & state machine chattering audit: make diagnose [DURATION=30]
+	@echo "Running Overtake Diagnostic Monitor (40 Hz SAT Polygon & State Chattering)..."
+	@if [ -f /.dockerenv ] || [ "$$(uname -s)" = "Linux" ]; then \
+		$(PYTHON) scripts/diagnose_overtaking.py $(if $(DURATION),--duration $(DURATION),); \
+	else \
+		docker compose exec -e CYCLONEDDS_URI="file:///etc/cyclonedds.xml" -it $(SERVICE) python3 scripts/diagnose_overtaking.py $(if $(DURATION),--duration $(DURATION),); \
+	fi
+
+pf_benchmark: ## Benchmark & tune Particle Filter parameters (RMSE & Raymarch FPS): make pf_benchmark [MAP=ifac_roboracer]
+	@echo "Running Particle Filter Tuning & Accuracy Benchmark using $(PYTHON)..."
+	@if [ -f /.dockerenv ] || [ "$$(uname -s)" = "Linux" ]; then \
+		$(PYTHON) scripts/benchmarks/benchmark_pf_raymarch.py --map $(or $(MAP),ifac_roboracer); \
+	else \
+		docker compose exec -e CYCLONEDDS_URI="file:///etc/cyclonedds.xml" -it $(SERVICE) python3 scripts/benchmarks/benchmark_pf_raymarch.py --map $(or $(MAP),ifac_roboracer); \
+	fi
+
+record: ## Safe whitelisted rosbag logging without CPU/IO drop: make record [NAME=session1]
+	@BAG_NAME=$(or $(NAME),f1tenth_$$(date +%Y%m%d_%H%M%S)); \
+	BAG_DIR="assets/bags/$$BAG_NAME"; \
+	TOPICS="/drive /scan /odom /car_state/odom /tf /tf_static /telemetry /imu/data /imu/data_raw /sensors/core /sensors/imu/raw /state /lap_data /ackermann_cmd"; \
+	echo "Starting safe whitelisted telemetry recording to $$BAG_DIR..."; \
+	mkdir -p assets/bags; \
+	if [ -f /.dockerenv ] || [ "$$(uname -s)" = "Linux" ]; then \
+		ros2 bag record -o "$$BAG_DIR" $$TOPICS --compression-mode file --compression-format zstd --max-cache-size 67108864; \
+	else \
+		docker compose exec -e CYCLONEDDS_URI="file:///etc/cyclonedds.xml" -it $(SERVICE) ros2 bag record -o "$$BAG_DIR" $$TOPICS --compression-mode file --compression-format zstd --max-cache-size 67108864; \
+	fi

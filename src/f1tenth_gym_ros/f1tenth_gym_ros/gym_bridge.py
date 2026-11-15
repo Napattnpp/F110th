@@ -21,6 +21,7 @@
 # SOFTWARE.
 
 import pathlib
+import time
 
 import rclpy
 from rclpy.node import Node
@@ -28,6 +29,7 @@ from rosgraph_msgs.msg import Clock
 from std_msgs.msg import Bool
 
 from sensor_msgs.msg import LaserScan
+from visualization_msgs.msg import Marker, MarkerArray
 from nav_msgs.msg import Odometry
 from geometry_msgs.msg import PoseStamped
 from geometry_msgs.msg import PoseWithCovarianceStamped
@@ -181,6 +183,7 @@ class GymBridge(Node):
         self.declare_parameter('scan_angle_min', -135.0)
         self.declare_parameter('scan_angle_max', 135.0)
         self.declare_parameter('map_path', 'ifac_roboracer')
+        self.declare_parameter('sim_map_name', '')
         self.declare_parameter('map_img_ext', '.png')
         self.declare_parameter('num_agent', 1)
         self.declare_parameter('sx', 0.0)
@@ -216,6 +219,11 @@ class GymBridge(Node):
             raise ValueError('vehicle_params should be either f1tenth, fullscale, or f1fifth.')
 
         scale = self.get_parameter('scale').value
+        self.map_scale = float(scale)
+        self.sim_map_name = self.get_parameter('sim_map_name').value
+        self.virtual_actor_stale_timeout_sec = 0.5  # Ten missed 20 Hz Studio updates.
+        self.virtual_actors = {}
+        self.virtual_actor_last_update = None
         map_path = self.get_parameter('map_path').value
         map_yaml_path = _resolve_map_yaml_path(map_path)
 
@@ -429,6 +437,60 @@ class GymBridge(Node):
             '/pause_sim',
             self.pause_callback,
             10)
+        self.virtual_actors_sub = self.create_subscription(
+            MarkerArray, '/sim/actors', self.virtual_actors_callback, 10
+        )
+
+    def virtual_actors_callback(self, msg: MarkerArray):
+        """Store Web Studio actor geometry for Gym's scan and collision step."""
+        self.virtual_actor_last_update = time.monotonic()
+        for marker in msg.markers:
+            prefix, separator, actor_map = marker.ns.partition(':')
+            if prefix != 'sim_studio_obstacles' or not separator or actor_map != self.sim_map_name:
+                continue
+            key = (marker.ns, marker.id)
+            if marker.action == Marker.DELETEALL:
+                self.virtual_actors.clear()
+            elif marker.action == Marker.DELETE:
+                self.virtual_actors.pop(key, None)
+            elif marker.action == Marker.ADD:
+                if marker.header.frame_id.lstrip('/') != 'map':
+                    self.get_logger().warning(
+                        f"Ignoring simulator actor {key}: expected map frame, got '{marker.header.frame_id}'",
+                        throttle_duration_sec=2.0,
+                    )
+                    continue
+                if marker.scale.x <= 0.0 or marker.scale.y <= 0.0:
+                    continue
+                yaw = Rotation.from_quat([
+                    marker.pose.orientation.x,
+                    marker.pose.orientation.y,
+                    marker.pose.orientation.z,
+                    marker.pose.orientation.w,
+                ]).as_euler('xyz')[2]
+                self.virtual_actors[key] = (
+                    marker.pose.position.x * self.map_scale,
+                    marker.pose.position.y * self.map_scale,
+                    yaw,
+                    marker.scale.x * self.map_scale,
+                    marker.scale.y * self.map_scale,
+                )
+        self._apply_virtual_actors()
+
+    def _apply_virtual_actors(self):
+        actors = np.asarray(list(self.virtual_actors.values()), dtype=np.float64)
+        if actors.size == 0:
+            actors = np.empty((0, 5), dtype=np.float64)
+        self.env.unwrapped.sim.set_virtual_obstacles(actors)
+
+    def _refresh_virtual_actors(self):
+        if (
+            self.virtual_actor_last_update is not None
+            and time.monotonic() - self.virtual_actor_last_update > self.virtual_actor_stale_timeout_sec
+        ):
+            self.virtual_actors.clear()
+            self.virtual_actor_last_update = None
+            self._apply_virtual_actors()
 
     def pause_callback(self, msg):
         self.sim_paused = msg.data
@@ -506,7 +568,8 @@ class GymBridge(Node):
             self.drive_timer_callback()
             self.timer_callback()
 
-    def drive_timer_callback(self): 
+    def drive_timer_callback(self):
+        self._refresh_virtual_actors()
         if self.sim_paused:
             return  # Skip stepping the sim if paused
         

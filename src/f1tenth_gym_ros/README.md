@@ -118,6 +118,9 @@ You can then run another node by creating another bash session in `tmux` or a se
 - Topic names and namespaces can be configured but is recommended to leave uncahnged.
 - The map can be changed via the `map_path` parameter. It can be a package-relative path like `maps/levine` or a built-in gym track name like `Spielberg`. The map follows the ROS convention; the image file and the `yaml` file should live together.
 - The `num_agent` parameter can be changed to either 1 or 2 for single or two agent racing. Multi-agent racing (>2) is planned, but not yet supported by the gym_ros.
+- Web Sim Obstacle Studio is a scenario editor, not a second physics simulator. Its default `sensor` mode publishes actor geometry to `/sim/actors`; Gym ray-casts those actors into `/scan` and includes them in its collision check. Run `python3 scripts/sim/sim_obstacle_web.py --map <map_name>` for this mode.
+- `python3 scripts/sim/sim_obstacle_web.py --map <map_name> --mode oracle` is a planner-only test mode. It publishes known obstacles to `/perception/fake_obstacles` and bypasses LiDAR detection. Do not run both modes against the same Studio instance.
+- Gym ignores actors tagged for a different map and clears its actor geometry after Studio updates stop.
 - The ego and opponent starting pose can also be changed via parameters, these are in the global map coordinate frame.
 - Foxglove launch behavior can be configured in `sim.yaml` under `foxglove.ros__parameters`:
   - `open_foxglove`: `True` or `False`

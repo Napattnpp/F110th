@@ -17,9 +17,9 @@ A simplified version of the state machine is shown in the figure below.
 - `splini_hyst_timer_sec`: Time that overtake state is blocked when switching side for overtaking
 - `splini_ttl`: Tim to live in seconds for a cached overtaking trajectory
 - `emergency_break_horizon`: Distance to obstacle at which emergency break flag is triggered in meters. NOTE: no emergency break behaviour is currently implemented.
-- `ftg_speed_mps`: Treshold speed below which the Follow-the-gap counter is incremented.
-- `ftg_timer_sec`: Treshold time above which the Follow-the-gap state is enforced. 
-- `ftg_active`: Flag to force the Follow-the-gap state.
+- `enable_ftg_on_trailing_stall`: Enables the automatic switch from `TRAILING` to `FTGONLY` after speed stays below the threshold for the configured timer. It does not control manual FTG, FTG-only zones, recovery alignment, or standalone FTG mode.
+- `ftg_threshold_speed`: `TRAILING` speed below which the fallback timer accumulates, in m/s.
+- `ftg_timer_sec`: Time below the speed threshold in `TRAILING` before switching to `FTGONLY`, in seconds.
 - `force_GBTRACK`: Flag to force the GBTRACK state.
 - `volt_threshold`: Voltage threshold for the battery, below which the `low_bat` flag is triggered.
 

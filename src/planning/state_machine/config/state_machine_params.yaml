@@ -8,7 +8,7 @@ state_machine:
     volt_threshold: 11. # [V] voltage threshold below which we start screaming
 
     force_state: False  # force state to be the one specified in force_state_choice
-    ftg_disabled: True  # disable FTG (Follow the Gap) fallback mode when stuck trailing (preserves racing autonomy)
-    ftg_threshold_speed: 0.35 # [m/s] speed below which car is considered blocked/stuck in TRAILING
-    ftg_timer_sec: 2.0 # [s] time we have to stay slower than ftg_threshold_speed before activating FTG fallback
+    enable_ftg_on_trailing_stall: false # Enable automatic FTG only after a sustained low-speed stall in TRAILING
+    ftg_threshold_speed: 0.35 # [m/s] TRAILING speed below which the fallback timer accumulates
+    ftg_timer_sec: 2.0 # [s] time below ftg_threshold_speed in TRAILING before switching to FTGONLY
 

@@ -129,22 +129,40 @@ class GlobalRepublisher(Node):
         self.graph_lattice = msg
 
     def global_republisher(self):
-        traj_type = self.get_parameter('trajectory_type').get_parameter_value().string_value
+        raw_traj = self.get_parameter('trajectory_type').get_parameter_value().string_value
+        traj_type = (raw_traj or 'minimum_curvature').strip().lower()
 
-        # Select which trajectory to publish on /global_waypoints
-        if traj_type == 'shortest_path':
+        # Select which trajectory to publish on /global_waypoints (supporting standard aliases)
+        if traj_type in ['shortest_path', 'sp']:
+            active_mode = 'shortest_path'
             wpnts_to_pub = self.glb_sp_wpnts
             markers_to_pub = self.glb_sp_markers
-        elif traj_type == 'centerline':
+            color_rgb = (1.0, 0.85, 0.0)
+        elif traj_type in ['centerline', 'center', 'centre', 'cl']:
+            active_mode = 'centerline'
             wpnts_to_pub = self.centerline_wpnts
             markers_to_pub = self.centerline_markers
-            if wpnts_to_pub is not None:
-                for wp in wpnts_to_pub.wpnts:
-                    if wp.vx_mps == 0.0:
-                        wp.vx_mps = 2.0
-        else: # default to minimum_curvature
+            color_rgb = (0.2, 0.9, 0.2)
+        else: # default to minimum_curvature / mincurv / iqp / raceline
+            active_mode = 'minimum_curvature'
             wpnts_to_pub = self.glb_wpnts
             markers_to_pub = self.glb_markers
+            color_rgb = (0.0, 0.85, 1.0)
+
+        # Log active mode changes and synchronize track_length parameter
+        if wpnts_to_pub is not None and hasattr(wpnts_to_pub, 'wpnts') and len(wpnts_to_pub.wpnts) > 0:
+            if not hasattr(self, '_last_logged_traj') or self._last_logged_traj != active_mode:
+                self._last_logged_traj = active_mode
+                num_w = len(wpnts_to_pub.wpnts)
+                speeds = [w.vx_mps for w in wpnts_to_pub.wpnts]
+                max_v = max(speeds) if speeds else 0.0
+                min_v = min(speeds) if speeds else 0.0
+                track_len = wpnts_to_pub.wpnts[-1].s_m
+                self.get_logger().info(
+                    f"[GlobalRepublisher] Serving trajectory: '{active_mode.upper()}' | "
+                    f"Waypoints: {num_w} | Track Length: {track_len:.2f}m | Speed Profile: [{min_v:.2f}, {max_v:.2f}] m/s"
+                )
+                self.set_parameters([rclpy.Parameter('track_length', rclpy.Parameter.Type.DOUBLE, float(track_len))])
 
         # Defensive reconstruction for Foxglove: ensure markers_to_pub has non-zero scale and real coordinates
         needs_rebuild = False
@@ -159,7 +177,6 @@ class GlobalRepublisher(Node):
             rebuilt = MarkerArray()
             max_vx = max([w.vx_mps for w in wpnts_to_pub.wpnts]) if len(wpnts_to_pub.wpnts) > 0 else 1.0
             max_vx = max(max_vx, 1.0)
-            color_rgb = (1.0, 0.85, 0.0) if traj_type == 'shortest_path' else (0.0, 0.85, 1.0)
             for i, w in enumerate(wpnts_to_pub.wpnts):
                 m = Marker()
                 m.header.frame_id = 'map'
@@ -179,9 +196,9 @@ class GlobalRepublisher(Node):
                 m.pose.orientation.w = 1.0
                 rebuilt.markers.append(m)
             markers_to_pub = rebuilt
-            if traj_type == 'shortest_path':
+            if active_mode == 'shortest_path':
                 self.glb_sp_markers = rebuilt
-            elif traj_type == 'centerline':
+            elif active_mode == 'centerline':
                 self.centerline_markers = rebuilt
             else:
                 self.glb_markers = rebuilt

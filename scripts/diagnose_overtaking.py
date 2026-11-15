@@ -258,7 +258,8 @@ class OvertakeDiagnosticMonitor(Node):
         print(f" Minimum Car Separation      : {self.min_car_distance:.3f} m")
         print(f" Wall Touches / Impacts      : {self.wall_touches} {'❌ FAILED' if self.wall_touches > 0 else '✅ PASSED (0 wall touches)'}")
         print(f" Minimum Wall Clearance      : {self.min_wall_clearance:.3f} m")
-        print(f" State Cycles (Trail <-> OT) : {self.state_cycles} {'⚠️ CHATTERING' if self.state_cycles > 4 else '✅ CLEAN PASS'}")
+        is_chattering = (self.state_cycles / max(1.0, t_tot)) > 1.2
+        print(f" State Cycles (Trail <-> OT) : {self.state_cycles} {'⚠️ CHATTERING (>1.2 Hz)' if is_chattering else '✅ CLEAN PASSES'}")
         print(f" Sudden Speed Drops to ~0    : {len(self.speed_drop_events)}")
         for ev in self.speed_drop_events:
             print(f"   - T+{ev['time']:.2f}s: {ev['drop_from']:.2f} -> {ev['drop_to']:.2f} m/s at s={ev['s']:.2f}m ({ev['state']})")
@@ -266,10 +267,19 @@ class OvertakeDiagnosticMonitor(Node):
 
 
 def main():
+    parser = argparse.ArgumentParser(description="F1TENTH Overtake Diagnostic Monitor")
+    parser.add_argument("--duration", type=float, default=0.0, help="Run duration in seconds (0 = run indefinitely)")
+    args, _ = parser.parse_known_args()
+
     rclpy.init()
     node = OvertakeDiagnosticMonitor()
+    t_start = time.time()
     try:
-        rclpy.spin(node)
+        while rclpy.ok():
+            rclpy.spin_once(node, timeout_sec=0.1)
+            if args.duration > 0 and (time.time() - t_start) >= args.duration:
+                break
+        node.print_summary()
     except KeyboardInterrupt:
         node.print_summary()
     finally:
