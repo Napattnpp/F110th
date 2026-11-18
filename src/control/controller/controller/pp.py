@@ -231,8 +231,12 @@ class PP_Controller:
         idx_la_position = self.nearest_waypoint(la_position, self.waypoint_array_in_map[:, :2])
         global_speed = self.waypoint_array_in_map[idx_la_position, 2]
         local_curv = abs(self.waypoint_array_in_map[idx_la_position, 5]) if self.waypoint_array_in_map.shape[1] > 5 else 0.0
-        if (self.state in ("TRAILING", "StateType.TRAILING") and (self.opponent is not None)): #Trailing controller
-            speed_command = self.trailing_controller(global_speed, local_curv)
+        if self.state in ("TRAILING", "StateType.TRAILING"):
+            if self.opponent is not None:
+                speed_command = self.trailing_controller(global_speed, local_curv)
+            else:
+                blind_speed = getattr(self, 'blind_trailing_speed', 2.0)
+                speed_command = min(global_speed, blind_speed)
         else:
             self.trailing_speed = global_speed
             self.i_gap = 0
@@ -253,24 +257,30 @@ class PP_Controller:
             trailing_command: reference velocity for trailing
         """
 
-        self.gap = (self.opponent[0] - self.position_in_map_frenet[0]) % self.track_length # gap to opponent
+        half_track = (self.track_length / 2.0) if self.track_length else 500.0
+        self.gap = (self.opponent[0] - self.position_in_map_frenet[0] + half_track) % self.track_length - half_track # gap to opponent
         self.gap_actual = self.gap
         
         # Adaptive slipstream gap and tactical momentum surge (Pillar 3, UNICORN SRC-125):
         # On straightaways (curvature < 0.08 rad/m), close down to 1.50m and surge closing speed
         # to arrive in the passing window with strong forward momentum (Delta v >= +0.8 m/s).
         opp_speed = float(self.opponent[2])
-        if local_curv < 0.08:
-            target_gap = max(1.50, self.trailing_gap - 0.50)
-            if self.gap_actual > 2.50 and opp_speed > 0.5:
-                # Tactical Slipstream Surge: allow ego to carry closing delta only when far back
-                surge_speed = min(global_speed, max(opp_speed + 0.80, opp_speed * 1.15))
+        if opp_speed > 0.5:
+            if local_curv < 0.08:
+                target_gap = max(1.50, self.trailing_gap - 0.50)
+                if self.gap_actual > 2.50:
+                    # Tactical Slipstream Surge: allow ego to carry closing delta only when far back
+                    surge_speed = min(global_speed, max(opp_speed + 0.80, opp_speed * 1.15))
+                else:
+                    surge_speed = min(global_speed, opp_speed + 0.20)
             else:
-                surge_speed = min(global_speed, opp_speed + 0.20) if opp_speed > 0.5 else global_speed
+                # In corners and chicanes, maintain conservative 2.0m buffer with zero surge
+                target_gap = self.trailing_gap
+                surge_speed = min(global_speed, opp_speed)
         else:
-            # In corners and chicanes, maintain conservative 2.0m buffer with zero surge
+            # Stationary obstacle: safe approach crawl speed (never full raceline speed 8.5m/s!)
             target_gap = self.trailing_gap
-            surge_speed = min(global_speed, opp_speed) if opp_speed > 0.5 else global_speed
+            surge_speed = min(global_speed, 2.0)
 
         self.gap_should = target_gap
         self.gap_error = self.gap_should - self.gap_actual
@@ -285,33 +295,36 @@ class PP_Controller:
 
         # Static Obstacle Continuous Momentum & Stand-off Safety:
         # Stationary obstacles require approach momentum to smoothly initiate and execute evasion corridors.
-        # However, if ego closes within unsafe standoff buffer (gap <= 0.80m), ego must halt to avoid collision.
+        # However, if ego closes within unsafe standoff buffer (gap <= 1.40m), ego must halt to avoid collision.
         is_opp_static = bool(self.opponent[3]) or (opp_speed < 0.5)
         if is_opp_static:
-            if self.gap_actual <= 0.80:
+            if self.gap_actual <= 1.40 or (self.gap_actual - 1.40) < 1e-4:
                 # Stand-off emergency halt: Never ram a stationary obstacle
                 self.trailing_command = 0.0
-            elif self.gap_actual <= 1.30:
-                # Controlled taper down to stop buffer (smooth deceleration: 0.0 at 0.80m -> 0.60 m/s at 1.30m)
-                taper = (self.gap_actual - 0.80) / (1.30 - 0.80)
-                min_crawl = float(0.60 * taper)
+            elif self.gap_actual <= 2.20:
+                # Controlled taper down to stop buffer (smooth deceleration: 0.0 at 1.40m -> 0.50 m/s at 2.20m)
+                taper = (self.gap_actual - 1.40) / (2.20 - 1.40)
+                min_crawl = float(0.50 * taper)
                 self.trailing_command = float(np.clip(raw_cmd, min_crawl, surge_speed))
             else:
                 # Adequate clearance: maintain forward approach momentum (0.60 - 1.40 m/s)
-                min_crawl = float(np.clip(0.60 + 0.35 * (self.gap_actual - 1.30), 0.60, 1.40))
+                min_crawl = float(np.clip(0.60 + 0.35 * (self.gap_actual - 2.20), 0.60, 1.40))
                 self.trailing_command = float(np.clip(raw_cmd, min_crawl, surge_speed))
         else:
-            # Dynamic Opponent Soft-Taper Cushion:
-            # When inside target_gap, strictly cap speed to prevent rear-ending the opponent
-            if self.gap_actual <= target_gap and opp_speed > 0.0:
-                safe_buffer = 0.60
-                if self.gap_actual <= safe_buffer:
+            # Dynamic Opponent Kinematic Braking Envelope:
+            # Physical collision occurs at gap ~0.87m (wheelbase 0.33m + front overhang 0.25m + opp rear 0.29m).
+            # Enforce 1.20m safe buffer (>= 0.33m physical bumper clearance) so ego never rear-ends opponent.
+            # Kinematic braking cap: guarantees vehicle never rear-ends opponent regardless of approach speed:
+            # v_safe = sqrt(v_opp^2 + 2 * a_brake * max(0, gap - d_safe))
+            if opp_speed > 0.0:
+                d_safe = 1.20
+                a_brake = 3.5
+                if self.gap_actual <= d_safe:
                     speed_cap = 0.0
                 else:
-                    taper = (self.gap_actual - safe_buffer) / (target_gap - safe_buffer)
-                    speed_cap = opp_speed * taper
+                    speed_cap = float(np.sqrt(opp_speed**2 + 2.0 * a_brake * (self.gap_actual - d_safe)))
                 raw_cmd = min(raw_cmd, speed_cap)
-            self.trailing_command = float(np.clip(raw_cmd, 0, surge_speed))
+            self.trailing_command = float(np.clip(raw_cmd, 0.0, surge_speed))
 
         # If the opponent is lost/not visible and we are beyond target gap, cruise at blind trailing speed
         if (not self.opponent[4] and self.gap_actual > self.gap_should):

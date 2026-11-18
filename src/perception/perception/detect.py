@@ -287,6 +287,7 @@ class Detect(Node):
 
     def carStateCb(self, data: Odometry):
         self.car_s = data.pose.pose.position.x
+        self.car_d = data.pose.pose.position.y
     
     def dyn_param_cb(self, params: List[Parameter]):
         """
@@ -329,8 +330,14 @@ class Detect(Node):
 
     def laserPointOnTrack(self, s, d, car_s) -> bool:
         dist_ahead = normalize_s(s - car_s, self.track_length)
-        if dist_ahead < 0.40 or dist_ahead > self.max_viewing_distance:
+        if dist_ahead < -1.50 or dist_ahead > self.max_viewing_distance:
             return False
+
+        # Reject candidate points falling within ego vehicle's physical chassis footprint
+        car_d = getattr(self, 'car_d', 0.0)
+        if abs(dist_ahead) <= 0.35 and abs(d - car_d) <= 0.20:
+            return False
+
         if abs(d) >= self.biggest_d:
             return False
         if abs(d) <= self.smallest_d:

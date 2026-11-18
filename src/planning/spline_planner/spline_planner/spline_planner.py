@@ -99,12 +99,12 @@ class ObstacleSpliner(Node):
         self.post_apex_0 = 1.3
         self.post_apex_1 = 2.0
         self.post_apex_2 = 2.8
-        self.evasion_dist = 0.32
+        self.evasion_dist = 0.40
         self.obs_traj_tresh = 0.55
-        self.spline_bound_mindist = 0.18
+        self.spline_bound_mindist = 0.15
         self.fixed_pred_time = 0.15
         self.kd_obs_pred = 1.0
-        self.ot_side_switch_cur_d_thresh = 0.15
+        self.ot_side_switch_cur_d_thresh = 0.28
         self.spline_max_alat = 6.5
         self.spline_abrake_max = 5.0
         self.spline_aaccel_max = 4.0
@@ -302,7 +302,14 @@ class ObstacleSpliner(Node):
     #################### CALLBACKS####################
     def obs_cb(self, msg: ObstacleArray):
         # Callback function for obstacle data
-        self.obs = msg
+        if len(msg.obstacles) > 0:
+            self.obs = msg
+            self.obs_ttl = 14
+        else:
+            if hasattr(self, 'obs_ttl') and self.obs_ttl > 0:
+                self.obs_ttl -= 1
+            else:
+                self.obs = msg
 
     def hsm_state_cb(self, msg: String):
         self.hsm_state = msg.data.strip()
@@ -514,50 +521,78 @@ class ObstacleSpliner(Node):
         # Only enforce side commitment hysteresis while actively in OVERTAKE!
         if getattr(self, 'hsm_state', '') != "OVERTAKE":
             return True
-        if self.last_ot_side == "":
+        if self.last_ot_side == "" or more_space == self.last_ot_side:
             return True
-        if abs(self.cur_d) > self.ot_side_switch_cur_d_thresh and more_space != self.last_ot_side:
+        # If ego is laterally committed in the direction of last_ot_side, do not switch.
+        # Positive d is LEFT; negative d is RIGHT.
+        # Ego is only committed to "left" if cur_d > +thresh, and to "right" if cur_d < -thresh.
+        cur_d = self.cur_d if self.cur_d is not None else 0.0
+        committed_to_last = (self.last_ot_side == "left" and cur_d > self.ot_side_switch_cur_d_thresh) or \
+                            (self.last_ot_side == "right" and cur_d < -self.ot_side_switch_cur_d_thresh)
+        if committed_to_last:
             if hasattr(self, 'get_logger'):
                 self.get_logger().info(
-                    f"Can't switch sides ({more_space} vs last {self.last_ot_side}), because cur_d ({self.cur_d:.2f}) > threshold ({self.ot_side_switch_cur_d_thresh:.2f})",
+                    f"Holding side commitment to {self.last_ot_side} (cur_d={cur_d:.2f}), rejecting switch to {more_space}",
                     throttle_duration_sec=1.0
                 )
             return False
         return True
 
     def _more_space(self, obstacle: Obstacle, gb_wpnts: List[Any], gb_idxs: List[int]) -> Tuple[str, float]:
-        left_gap = gb_wpnts[gb_idxs[0]].d_left - obstacle.d_left
-        right_gap = abs(gb_wpnts[gb_idxs[0]].d_right) + obstacle.d_right
+        apex_idx = gb_idxs[0]
+        n_pts = len(gb_wpnts) if gb_wpnts else 1
+        # Physical passing gap evaluated across obstacle envelope (+- 8 waypoints = +- 0.80m)
+        obs_wpnts = min(8, n_pts // 4)
+        min_obs_d_left = min(getattr(gb_wpnts[(apex_idx + k) % n_pts], 'd_left', 1.0) for k in range(-obs_wpnts, obs_wpnts + 1))
+        min_obs_d_right = min(abs(getattr(gb_wpnts[(apex_idx + k) % n_pts], 'd_right', 1.0)) for k in range(-obs_wpnts, obs_wpnts + 1))
+        left_gap = min_obs_d_left - obstacle.d_left
+        right_gap = min_obs_d_right + obstacle.d_right
         nominal_safe_space = self.evasion_dist + self.spline_bound_mindist
-        min_passable_gap = 0.34  # Physical car width ~0.28m + safety buffer
+        is_dynamic_opp = (not getattr(obstacle, 'is_static', False)) and (getattr(obstacle, 'vs', 0.0) >= 0.5)
+        min_passable_gap = 0.42 if is_dynamic_opp else 0.35  # Car width ~0.31m + minimum safety buffer
 
         # Proportional Corridor Centering with Parallel Plateau Offset:
-        # On wide tracks, expand evasion offset up to max_evasion_cap (0.50m) for safe clearance from obstacle.
-        # In narrow corridors (like lab tracks), clamp safely within available gap.
-        max_evasion_cap = getattr(self, 'max_evasion_offset', 0.50)
-        min_evasion_floor = getattr(self, 'evasion_dist', 0.32)
+        # Dynamic opponents require wider lateral clearance to safely accommodate relative drift
+        max_evasion_cap = getattr(self, 'max_evasion_offset', 0.65 if is_dynamic_opp else 0.52)
+        min_evasion_floor = getattr(self, 'evasion_dist', 0.46 if is_dynamic_opp else 0.35)
 
         if left_gap >= nominal_safe_space:
-            evasion_offset_left = min(max(min_evasion_floor, left_gap * 0.40), max(min_evasion_floor, left_gap - self.spline_bound_mindist))
+            evasion_offset_left = min(max(min_evasion_floor, left_gap * 0.45), max(min_evasion_floor, left_gap - self.spline_bound_mindist))
             evasion_offset_left = min(max_evasion_cap, evasion_offset_left)
         else:
-            evasion_offset_left = max(0.18, min(max_evasion_cap, left_gap * 0.50))
+            evasion_offset_left = min(max_evasion_cap, max(min_evasion_floor, left_gap * 0.50))
 
         if right_gap >= nominal_safe_space:
-            evasion_offset_right = min(max(min_evasion_floor, right_gap * 0.40), max(min_evasion_floor, right_gap - self.spline_bound_mindist))
+            evasion_offset_right = min(max(min_evasion_floor, right_gap * 0.45), max(min_evasion_floor, right_gap - self.spline_bound_mindist))
             evasion_offset_right = min(max_evasion_cap, evasion_offset_right)
         else:
-            evasion_offset_right = max(0.18, min(max_evasion_cap, right_gap * 0.50))
+            evasion_offset_right = min(max_evasion_cap, max(min_evasion_floor, right_gap * 0.50))
 
         candidate_d_apex_left = obstacle.d_left + evasion_offset_left
         candidate_d_apex_right = obstacle.d_right - evasion_offset_right
+
+        # 0. Passability Filter: If only one side meets minimum passable width, mandate that side!
+        if right_gap >= min_passable_gap and left_gap < min_passable_gap:
+            return "right", candidate_d_apex_right
+        if left_gap >= min_passable_gap and right_gap < min_passable_gap:
+            return "left", candidate_d_apex_left
+        if right_gap < min_passable_gap and left_gap < min_passable_gap:
+            return "", 0.0
 
         # Obstacle lateral placement bias:
         # If obstacle is placed toward one side of the raceline, prioritize passing on the opposite side
         # where the track is open, rather than squeezing into the narrow margin between obstacle and wall!
         obs_d_center = getattr(obstacle, 'd_center', 0.0)
 
-        # 1. Physical Space Dominance:
+        # 1. Obstacle lateral placement bias when BOTH sides have nominal safe room:
+        # If both sides meet nominal safe room, pass on the side opposite the obstacle offset!
+        if left_gap >= nominal_safe_space and right_gap >= nominal_safe_space and abs(obs_d_center) >= 0.04:
+            if obs_d_center > 0:
+                return "right", candidate_d_apex_right
+            else:
+                return "left", candidate_d_apex_left
+
+        # 2. Physical Space Dominance:
         # If one side has significantly more drivable track room (>= 0.15m advantage) and meets minimum passable width,
         # ALWAYS prioritize the wider, safer side rather than squeezing between obstacle and outer wall!
         if right_gap >= left_gap + 0.15 and right_gap >= min_passable_gap:
@@ -565,15 +600,15 @@ class ObstacleSpliner(Node):
         elif left_gap >= right_gap + 0.15 and left_gap >= min_passable_gap:
             return "left", candidate_d_apex_left
 
-        # 2. If only right has safe room
+        # 3. If only right has safe room
         if right_gap >= nominal_safe_space and left_gap < nominal_safe_space:
             return "right", candidate_d_apex_right
 
-        # 3. If only left has safe room
+        # 4. If only left has safe room
         elif left_gap >= nominal_safe_space and right_gap < nominal_safe_space:
             return "left", candidate_d_apex_left
 
-        # 4. If neither side meets nominal clearance: check if either side is physically passable (narrow track mode)
+        # 5. If neither side meets nominal clearance: check if either side is physically passable (narrow track mode)
         elif left_gap < nominal_safe_space and right_gap < nominal_safe_space:
             if max(left_gap, right_gap) >= min_passable_gap:
                 if left_gap >= right_gap:
@@ -712,19 +747,27 @@ class ObstacleSpliner(Node):
                 self.last_ot_side = ""
                 return wpnts, mrks
 
-            # Reset side commitment hysteresis when target obstacle changes
+            # Reset side commitment hysteresis when target obstacle changes (by ID or spatial distance)
             target_obs_id = getattr(closest_obs, 'id', -1)
-            if target_obs_id != getattr(self, 'last_target_obs_id', None):
+            cur_obs_s = float(getattr(closest_obs, 's_center', 0.0))
+            last_obs_s = getattr(self, 'last_target_obs_s', None)
+            s_diff_target = (abs((cur_obs_s - last_obs_s + half_track) % self.gb_max_s - half_track)) if last_obs_s is not None else 999.0
+            target_changed = (target_obs_id != getattr(self, 'last_target_obs_id', None)) or (s_diff_target > 2.5)
+            if target_changed:
                 self.last_target_obs_id = target_obs_id
+                self.last_target_obs_s = cur_obs_s
                 self.last_ot_side = ""
 
             # Determine candidate side order respecting side commitment hysteresis
+            opposite_side = "right" if more_space == "left" else "left"
             candidate_sides = []
             if not self._check_ot_side_possible(more_space):
                 if self.last_ot_side != "":
-                    candidate_sides = [self.last_ot_side]
+                    # Prioritize committed side, but keep more_space as fallback if committed side is blocked
+                    candidate_sides = [self.last_ot_side, more_space]
+                else:
+                    candidate_sides = [more_space, opposite_side]
             else:
-                opposite_side = "right" if more_space == "left" else "left"
                 candidate_sides = [more_space, opposite_side]
 
             # Publish visualization marker for the apex reference point
@@ -739,69 +782,88 @@ class ObstacleSpliner(Node):
             spline_res = 0.1
 
             for cand_side in candidate_sides:
-                # Compute apex distance for this candidate side with corridor centering
-                max_evasion_cap = getattr(self, 'max_evasion_offset', 0.50)
-                min_evasion_floor = getattr(self, 'evasion_dist', 0.32)
-                if cand_side == "right":
-                    right_gap = abs(gb_wpnts[gb_idxs[0]].d_right) + closest_obs.d_right
-                    if right_gap >= self.evasion_dist + self.spline_bound_mindist:
-                        evasion_offset = min(max(min_evasion_floor, right_gap * 0.40), max(min_evasion_floor, right_gap - self.spline_bound_mindist))
-                        evasion_offset = min(max_evasion_cap, evasion_offset)
-                    else:
-                        evasion_offset = max(0.18, min(max_evasion_cap, right_gap * 0.50))
-                    cand_d_apex = closest_obs.d_right - evasion_offset
-                else:
-                    left_gap = gb_wpnts[gb_idxs[0]].d_left - closest_obs.d_left
-                    if left_gap >= self.evasion_dist + self.spline_bound_mindist:
-                        evasion_offset = min(max(min_evasion_floor, left_gap * 0.40), max(min_evasion_floor, left_gap - self.spline_bound_mindist))
-                        evasion_offset = min(max_evasion_cap, evasion_offset)
-                    else:
-                        evasion_offset = max(0.18, min(max_evasion_cap, left_gap * 0.50))
-                    cand_d_apex = closest_obs.d_left + evasion_offset
-
-                # Form 9 control points along the evasion trajectory (Trapezoidal Parallel Plateau):
-                # 1. Ramps smoothly outward: pre_apex_0 -> pre_apex_1 -> pre_apex_2
-                # 2. Holds a constant parallel offset alongside the opponent: -0.50m -> 0.0m -> +0.50m
-                # 3. Merges gently back to raceline: p_exit_0 -> p_exit_1 -> p_exit_2 (< 8 deg re-entry angle)
-                p_exit_0 = max(1.2, min(1.6, self.post_apex_0))
-                p_exit_1 = max(p_exit_0 + 0.8, min(2.6, self.post_apex_1))
-                p_exit_2 = max(p_exit_1 + 1.2, min(4.2, self.post_apex_2))
-                evasion_offsets = [
-                    (self.pre_apex_0, 0.0),
-                    (self.pre_apex_1, 0.40 * cand_d_apex),
-                    (self.pre_apex_2, 0.90 * cand_d_apex),
-                    (-0.50,           cand_d_apex),
-                    (0.0,             cand_d_apex),
-                    (0.50,            cand_d_apex),
-                    (p_exit_0,        0.65 * cand_d_apex),
-                    (p_exit_1,        0.25 * cand_d_apex),
-                    (p_exit_2,        0.0),
-                ]
-                # Speed-Adaptive Corridor Sizing:
-                v_ego_eff = max(0.4, float(self.cur_vs)) if self.cur_vs is not None else 1.0
                 is_obs_static = getattr(closest_obs, 'is_static', False) or (getattr(closest_obs, 'vs', 0.0) < 0.5)
 
-                if is_obs_static or v_ego_eff < 2.0:
-                    target_span = float(np.clip(1.5 * v_ego_eff + 1.0, 2.5, 4.5))
+                # Compute apex distance for this candidate side with corridor centering
+                # Dynamic opponents require wider lateral clearance to safely accommodate relative drift
+                max_evasion_cap = getattr(self, 'max_evasion_offset', 0.65 if not is_obs_static else 0.52)
+                min_evasion_floor = getattr(self, 'evasion_dist', 0.46 if not is_obs_static else 0.35)
+                min_safe_clearance = min_evasion_floor
+
+                n_pts = len(gb_wpnts) if gb_wpnts else 1
+                obs_wpnts = min(8, n_pts // 4)
+                min_obs_d_left = min(getattr(gb_wpnts[(gb_idxs[0] + k) % n_pts], 'd_left', 1.0) for k in range(-obs_wpnts, obs_wpnts + 1))
+                min_obs_d_right = min(abs(getattr(gb_wpnts[(gb_idxs[0] + k) % n_pts], 'd_right', 1.0)) for k in range(-obs_wpnts, obs_wpnts + 1))
+
+                if cand_side == "right":
+                    right_gap = min_obs_d_right + closest_obs.d_right
+                    if right_gap < min_safe_clearance:
+                        continue  # Corridor physically impassable without collision, skip side
+                    evasion_offset = min(max_evasion_cap, max(min_evasion_floor, right_gap * 0.45))
+                    cand_d_apex = closest_obs.d_right - evasion_offset
                 else:
-                    target_span = float(np.clip(1.5 * v_ego_eff + 1.5, 3.5, 6.5))
+                    left_gap = min_obs_d_left - closest_obs.d_left
+                    if left_gap < min_safe_clearance:
+                        continue  # Corridor physically impassable without collision, skip side
+                    evasion_offset = min(max_evasion_cap, max(min_evasion_floor, left_gap * 0.45))
+                    cand_d_apex = closest_obs.d_left + evasion_offset
 
-                # Track length upper bound (prevent spline wrapping more than 22% of total track)
-                target_span = min(target_span, 0.22 * self.gb_max_s)
+                # Multi-Obstacle Sequential Corridor Chaining:
+                # If there is a secondary obstacle ahead on the raceline within re-entry horizon (< 4.5m),
+                # hold the evasion offset continuously through the second obstacle instead of diving back into it!
+                sec_obs_ahead = [
+                    o for o in close_obs
+                    if o is not closest_obs and 0.8 < ((o.s_center - s_apex + half_track) % self.gb_max_s - half_track) < 4.5
+                ]
+                has_chain = False
+                s_rel_next = 0.0
+                if len(sec_obs_ahead) > 0:
+                    next_obs = min(sec_obs_ahead, key=lambda o: (o.s_center - s_apex + half_track) % self.gb_max_s - half_track)
+                    s_rel_next = (next_obs.s_center - s_apex + half_track) % self.gb_max_s - half_track
+                    if abs(getattr(next_obs, 'd_center', 0.0)) < 0.45:
+                        has_chain = True
+                # Speed-Adaptive Corridor Sizing & Parallel Plateau Geometry:
+                v_ego_eff = max(0.4, float(self.cur_vs)) if self.cur_vs is not None else 1.0
 
-                # Curvature compression: when approaching or inside a tight corner, compress span
-                avg_curv = float(np.mean(np.abs(kappas[:12]))) if len(kappas) > 0 else 0.0
-                if avg_curv > 0.20:
-                    curv_factor = float(np.clip(1.0 - 0.45 * (avg_curv - 0.20), 0.55, 1.0))
-                    target_span *= curv_factor
+                # Ensure vehicle reaches full cand_d_apex comfortably before the apex
+                # plateau_pre >= 1.20m guarantees vehicle front bumper (0.48m reach) has completed full lateral shift well before obstacle envelope (0.20m)
+                # plateau_post >= 0.85m ensures vehicle rear overhang completely clears the obstacle before re-entry ramp begins
+                plateau_pre = 1.20 if is_obs_static else 1.25
+                plateau_post = 0.85 if is_obs_static else 0.90
+                ramp_in = max(2.2, min(3.0, 0.45 * v_ego_eff + 1.2)) if is_obs_static else max(2.4, min(3.5, 0.7 * v_ego_eff + 1.2))
+                ramp_out = max(1.2, min(1.8, 0.35 * v_ego_eff + 0.8)) if is_obs_static else max(2.2, min(3.5, 0.8 * v_ego_eff + 1.2))
 
-                nominal_span = evasion_offsets[-1][0] - evasion_offsets[0][0]
-                span_scale = target_span / nominal_span
+                if has_chain:
+                    p_exit_0 = s_rel_next + plateau_post + 0.35 * ramp_out
+                    p_exit_1 = s_rel_next + plateau_post + 0.70 * ramp_out
+                    p_exit_2 = s_rel_next + plateau_post + ramp_out
+                    evasion_offsets = [
+                        (-ramp_in - plateau_pre,        0.0),
+                        (-0.5 * ramp_in - plateau_pre,  0.45 * cand_d_apex),
+                        (-plateau_pre,                  cand_d_apex),
+                        (0.0,                           cand_d_apex),
+                        (s_rel_next * 0.5,              cand_d_apex),
+                        (s_rel_next,                    cand_d_apex),
+                        (s_rel_next + plateau_post,     cand_d_apex),
+                        (p_exit_0,                      0.65 * cand_d_apex),
+                        (p_exit_1,                      0.25 * cand_d_apex),
+                        (p_exit_2,                      0.0),
+                    ]
+                else:
+                    evasion_offsets = [
+                        (-ramp_in - plateau_pre,        0.0),
+                        (-0.5 * ramp_in - plateau_pre,  0.45 * cand_d_apex),
+                        (-plateau_pre,                  cand_d_apex),
+                        (0.0,                           cand_d_apex),
+                        (plateau_post,                  cand_d_apex),
+                        (plateau_post + 0.35 * ramp_out, 0.65 * cand_d_apex),
+                        (plateau_post + 0.70 * ramp_out, 0.25 * cand_d_apex),
+                        (plateau_post + ramp_out,       0.0),
+                    ]
 
                 evasion_points = []
                 for dst, di in evasion_offsets:
-                    scaled_dst = dst * span_scale
-                    si = s_apex + scaled_dst
+                    si = s_apex + dst
                     evasion_points.append([si, di])
                 evasion_points = np.array(evasion_points)
 
@@ -824,9 +886,11 @@ class ObstacleSpliner(Node):
                     di = d_cand[i]
                     if di >= 0:
                         clearance = w.d_left - di
+                        allowable_mindist = min(eff_bound_mindist, max(0.04, w.d_left - 0.03))
                     else:
                         clearance = abs(w.d_right) - abs(di)
-                    if clearance < eff_bound_mindist:
+                        allowable_mindist = min(eff_bound_mindist, max(0.04, abs(w.d_right) - 0.03))
+                    if clearance < allowable_mindist:
                         spatially_feasible = False
                         break
 
@@ -916,8 +980,7 @@ class ObstacleSpliner(Node):
                 del_mrk.header.stamp = self.get_clock().now().to_msg()
                 del_mrk.action = Marker.DELETEALL
                 mrks.markers.append(del_mrk)
-                wpnts.side_switch = True
-                self.last_switch_time = self.get_clock().now().to_msg()
+                wpnts.side_switch = False
                 return wpnts, mrks
 
             chosen_side, evasion_s, evasion_d = selected_spline

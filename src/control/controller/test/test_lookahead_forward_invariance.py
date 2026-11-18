@@ -50,20 +50,9 @@ def test_overtake_lateral_error_initializes_nearest_waypoint():
 
 def test_pure_pursuit_overtake_lateral_error_initializes_nearest_waypoint():
     """Verify PP_Controller initializes nearest waypoint on first OVERTAKE tick."""
-    pp = PP_Controller(
-        t_clip_min=0.5,
-        t_clip_max=5.0,
-        m_l1=0.2,
-        q_l1=1.0,
-        speed_lookahead=1.0,
-        lat_err_coeff=1.0,
-        acc_scaler_for_steer=1.0,
-        start_scale_speed=0.0,
-        end_scale_speed=10.0,
-        downscale_factor=0.0,
-        speed_scaler_for_steer=1.0,
-        steering_angle_limit=0.4,
-    )
+    pp = PP_Controller.__new__(PP_Controller)
+    pp.t_clip_min = 0.5
+    pp.t_clip_max = 5.0
     pp.state = "OVERTAKE"
     pp.position_in_map = np.array([[1.1, 0.05, 0.0]])
     pp.waypoint_array_in_map = np.zeros((3, 8))

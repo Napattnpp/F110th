@@ -478,30 +478,36 @@ class Controller(Node):
             self.track_length is not None:
 
             self.opponent_s = None
-            static_flag = False # If we have a Static and a Dynamic obstacle we prefer the dynamic
             closest_opp = self.track_length
             best_opp = None
             max_trailing_dist = min(15.0, self.track_length * 0.4)
 
+            half_track = self.track_length / 2.0
             for obstacle in data.obstacles:
-                opponent_dist = (obstacle.s_start - self.position_in_map_frenet[0]) % self.track_length
-                if opponent_dist > max_trailing_dist:
-                    continue  # Filter out wrap-around obstacles behind ego or far out of range
+                # Signed relative distance along track
+                rel_s = (obstacle.s_center - self.position_in_map_frenet[0] + half_track) % self.track_length - half_track
+                # Obstacles whose center is behind ego's rear axle (rel_s < 0.0) are already passed/alongside.
+                # Never allow obstacles behind ego to hijack trailing or hide forward obstacles!
+                if rel_s < 0.0 or rel_s > max_trailing_dist:
+                    continue  # Filter out obstacles behind or far out of range
 
-                is_dyn_priority = static_flag and not obstacle.is_static and (opponent_dist <= closest_opp + 3.0)
-                if opponent_dist < closest_opp or is_dyn_priority:
+                opponent_dist = rel_s
+                if opponent_dist < closest_opp:
                     closest_opp = opponent_dist
                     opponent_static = obstacle.is_static
                     opponent_s = obstacle.s_center
                     opponent_d = obstacle.d_center
                     opponent_vs = obstacle.vs
                     opponent_visible = obstacle.is_visible
-                    static_flag = bool(self.prioritize_dyn and opponent_static)
                     best_opp = [opponent_s, opponent_d, opponent_vs, opponent_static, opponent_visible]
 
             self.opponent = best_opp
+            self.opponent_ttl = 14
         else:
-            self.opponent = None
+            if hasattr(self, 'opponent_ttl') and self.opponent_ttl > 0:
+                self.opponent_ttl -= 1
+            else:
+                self.opponent = None
 
     def odom_cb(self, data: Odometry):
         self.speed_now = data.twist.twist.linear.x

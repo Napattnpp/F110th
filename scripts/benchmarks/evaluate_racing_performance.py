@@ -112,16 +112,29 @@ class RacingPerformanceEvaluator(Node):
                 self.wall_breach_count += 1
 
     def obs_cb(self, msg: ObstacleArray):
-        pass
+        self.latest_obstacles = msg.obstacles
 
     def collision_cb(self, msg: Bool):
         active = bool(msg.data)
+        # Suppress stale collision latch from before benchmark initialization
+        if time.time() - self.start_time < 0.5 and abs(self.current_v) < 0.2:
+            self.collision_active = active
+            return
         if active and not self.collision_active:
             self.collision_events += 1
+            obs_details = []
+            t_len = getattr(self, 'track_length', None) or 41.926
+            if hasattr(self, 'latest_obstacles') and self.latest_obstacles:
+                half_t = t_len / 2.0
+                for o in self.latest_obstacles:
+                    rel_s = (o.s_center - self.current_s + half_t) % t_len - half_t
+                    lat_d = abs(o.d_center - self.current_d)
+                    obs_details.append(f"obs#{o.id}(s_rel={rel_s:+.2f}m, d_rel={lat_d:.2f}m, v={o.vs:.1f}, static={o.is_static})")
+            obs_str = " | ".join(obs_details) if obs_details else "No tracked obstacles"
             self.get_logger().error(
                 f"[SIM COLLISION] Gym reported ego contact #{self.collision_events} "
                 f"at s={self.current_s:.2f}m, d={self.current_d:+.2f}m, "
-                f"v={self.current_v:.2f}m/s, state={self.current_state}"
+                f"v={self.current_v:.2f}m/s, state={self.current_state} | Nearest: {obs_str}"
             )
         self.collision_active = active
 

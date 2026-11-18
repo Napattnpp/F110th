@@ -73,10 +73,14 @@ class MockStateMachine:
         if not self.obstacles or self.cur_s is None or self.track_length is None:
             return False
         half_track = self.track_length / 2.0
+        cur_d = getattr(self, 'cur_d', 0.0) or 0.0
         for obs in self.obstacles:
             rel_s = (obs.s_center - self.cur_s + half_track) % self.track_length - half_track
-            if -1.2 <= rel_s <= 1.2:
-                return True
+            obs_len = max(0.35, getattr(obs, 'size', 0.40))
+            if abs(rel_s) <= (obs_len / 2.0 + 0.35):
+                lat_diff = abs(cur_d - obs.d_center)
+                if lat_diff >= 0.20:
+                    return True
         return False
 
     @property
@@ -221,6 +225,41 @@ def test_overtake_does_not_abort_on_sector_boundary_while_alongside():
     assert next_state == StateType.OVERTAKE, (
         f"Safety violation: Car aborted to {next_state} while alongside on sector boundary!"
     )
+
+
+def test_not_alongside_when_trailing_in_line():
+    """Verify that when ego is trailing directly in-line behind an obstacle,
+    it is NOT considered 'alongside', enabling safe transition to TRAILING if clearance is compromised.
+    """
+    sm = MockStateMachine()
+    obs = Obstacle()
+    obs.id = 5725
+    obs.s_center = 25.00
+    obs.s_start = 24.75
+    obs.s_end = 25.25
+    obs.d_center = 0.0
+    obs.vs = 2.0
+    sm.obstacles = [obs]
+
+    # Ego is 0.8m behind on the raceline (in-line)
+    sm.cur_s = 24.20
+    sm.cur_d = 0.0
+
+    assert sm._check_alongside_obstacle is False
+
+    # Clearance compromised (o_free = False) -> must transition to TRAILING, not stay stuck in OVERTAKE!
+    class BlockedCorridorStateMachine(MockStateMachine):
+        @property
+        def _check_ofree(self):
+            return False
+
+    sm_blocked = BlockedCorridorStateMachine()
+    sm_blocked.obstacles = [obs]
+    sm_blocked.cur_s = 24.20
+    sm_blocked.cur_d = 0.0
+
+    next_state = SpliniOvertakingTransition(sm_blocked)
+    assert next_state == StateType.TRAILING, f"Expected abort to TRAILING, got {next_state}"
 
 
 def test_avoidance_waypoint_approach_stitching():

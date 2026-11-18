@@ -69,6 +69,10 @@ class StateMachine(Node):
         self.force_ftg = False
         self.create_subscription(Bool, '/state_machine/force_ftg', self._force_ftg_cb, 10)
 
+        # Autonomy pause state from joy_combo_node (suppresses false stuck triggers when parked on grid)
+        self.pause_nav = True
+        self.create_subscription(Bool, '/pause_navigation', self._pause_nav_cb, 10)
+
         # SUBSCRIPTIONS
         volt_thresh = self.params.volt_threshold if self.params.volt_threshold is not None else 9.5
         self.battery_level = volt_thresh + 1.0
@@ -198,6 +202,11 @@ class StateMachine(Node):
         self.force_ftg = msg.data
         self.get_logger().info(f"[HSM] Force FTG mode updated: {self.force_ftg}")
 
+    def _pause_nav_cb(self, msg: Bool):
+        self.pause_nav = bool(msg.data)
+        if self.pause_nav:
+            self.stuck_counter = 0
+
     def battery_cb(self, msg: VescStateStamped):
         self.battery_level = msg.state.voltage_input
         self.vesc_current = getattr(msg.state, 'current_motor', 0.0)
@@ -288,13 +297,22 @@ class StateMachine(Node):
             self.avoidance_wpnts = data
             self.last_valid_avoidance_wpnts = data.wpnts.copy()
         else:
-            self.avoidance_wpnts = data
+            if getattr(data, 'side_switch', False):
+                self.avoidance_wpnts = data
+                self.last_valid_avoidance_wpnts = None
+                self.splini_ttl_counter = 0
+            elif getattr(self, 'splini_ttl_counter', 0) <= 0:
+                self.avoidance_wpnts = data
 
     def obstacles_cb(self, data):
         if len(data.obstacles) != 0:
             self.obstacles = data.obstacles
+            self.obstacles_ttl = int(0.35 * self.params.rate_hz)  # 14 frames persistence
         else:
-            self.obstacles = []
+            if hasattr(self, 'obstacles_ttl') and self.obstacles_ttl > 0:
+                self.obstacles_ttl -= 1
+            else:
+                self.obstacles = []
     
     def car_state_cb(self, data: PoseStamped):
         x = data.pose.position.x
@@ -320,6 +338,10 @@ class StateMachine(Node):
            false triggers when cutting apexes close to barriers.
         """
         if not self.params.enable_recovery:
+            return False
+
+        if getattr(self, 'pause_nav', False):
+            self.stuck_counter = 0
             return False
 
         front_dist, _ = self._evaluate_scan_clearance()
@@ -368,8 +390,8 @@ class StateMachine(Node):
 
     def _evaluate_scan_clearance(self) -> tuple[float, float]:
         """Calculates front bumper clearance and rear clearance from LiDAR scans.
-        Uses exact beam angles from LaserScan to reliably cover the entire front bumper
-        arc ([-55 deg, +55 deg]) regardless of whether the sensor has 270 deg or 360 deg FOV.
+        Filters out self-reflections (< 0.18m) to prevent vehicle body artifacts from
+        falsely triggering phantom rear obstructions.
         """
         if self.latest_scan is None or len(self.latest_scan.ranges) == 0:
             return 1.0, 1.0
@@ -382,13 +404,18 @@ class StateMachine(Node):
         angle_max = getattr(self.latest_scan, 'angle_max', 2.356)   # default +135 deg
         angles = np.linspace(angle_min, angle_max, n)
 
+        # Filter out vehicle body self-reflections (< 0.18m) and blind zones
+        valid_ranges = np.where((ranges > 0.18) & np.isfinite(ranges), ranges, 10.0)
+
         # Front bumper arc: [-55 deg, +55 deg] (covers head-on and oblique angle wall collisions)
         front_mask = np.abs(angles) <= np.deg2rad(55.0)
-        front_dist = float(np.min(ranges[front_mask])) if np.any(front_mask) else 1.0
+        front_dist = float(np.min(valid_ranges[front_mask])) if np.any(front_mask) else 1.0
 
         # Rear clearance: angles beyond +/- 115 deg (towards the rear corners)
+        # Filter vehicle chassis rear corners (> 0.24m) to avoid chassis self-reflections
+        rear_valid_ranges = np.where((ranges > 0.24) & np.isfinite(ranges), ranges, 10.0)
         rear_mask = np.abs(angles) >= np.deg2rad(115.0)
-        rear_dist = float(np.min(ranges[rear_mask])) if np.any(rear_mask) else 1.0
+        rear_dist = float(np.min(rear_valid_ranges[rear_mask])) if np.any(rear_mask) else 1.0
 
         return front_dist, rear_dist
 
@@ -406,13 +433,16 @@ class StateMachine(Node):
         angle_max = getattr(self.latest_scan, 'angle_max', 2.356)
         angles = np.linspace(angle_min, angle_max, n)
 
+        # Filter out vehicle body self-reflections (< 0.18m)
+        valid_ranges = np.where((ranges > 0.18) & np.isfinite(ranges), ranges, 10.0)
+
         # Right side arc: [-75 deg, -15 deg]
         right_mask = (angles >= np.deg2rad(-75.0)) & (angles <= np.deg2rad(-15.0))
         # Left side arc: [+15 deg, +75 deg]
         left_mask = (angles >= np.deg2rad(15.0)) & (angles <= np.deg2rad(75.0))
 
-        mean_right = float(np.mean(ranges[right_mask])) if np.any(right_mask) else 1.0
-        mean_left = float(np.mean(ranges[left_mask])) if np.any(left_mask) else 1.0
+        mean_right = float(np.mean(valid_ranges[right_mask])) if np.any(right_mask) else 1.0
+        mean_left = float(np.mean(valid_ranges[left_mask])) if np.any(left_mask) else 1.0
 
         # If left wall is closer (left <= right), steer left (+1.0) while reversing
         # so the rear swings left and the front swings RIGHT into open space away from the left wall
@@ -551,15 +581,19 @@ class StateMachine(Node):
         """Returns True if ego is currently physically alongside or overlapping any tracked obstacle.
         Used to prevent aborting an overtake maneuver while alongside, which would cause the vehicle
         to brake to a dead stop side-by-side with the obstacle.
+        Requires both longitudinal bumper overlap AND lateral adjacent corridor separation.
         """
         if not self.obstacles or self.cur_s is None or self.track_length is None:
             return False
         half_track = self.track_length / 2.0
+        cur_d = getattr(self, 'cur_d', 0.0) or 0.0
         for obs in self.obstacles:
             rel_s = (obs.s_center - self.cur_s + half_track) % self.track_length - half_track
-            # Physical obstacle influence window (-1.2m behind to +1.2m ahead)
-            if -1.2 <= rel_s <= 1.2:
-                return True
+            obs_len = max(0.35, getattr(obs, 'size', 0.40))
+            if abs(rel_s) <= (obs_len / 2.0 + 0.35):
+                lat_diff = abs(cur_d - obs.d_center)
+                if lat_diff >= 0.20:
+                    return True
         return False
 
     @property
@@ -685,17 +719,12 @@ class StateMachine(Node):
         """Evaluates whether all dynamic and sector racecraft conditions are met
         to safely launch an overtake from TRAILING mode.
         """
-        # 0. Overtake Cooldown: enforce settling in TRAILING before re-attacking moving opponents
-        # Prevents high-frequency chattering and perpetual offline dwelling.
-        # Static obstacles (stationary barriers) bypass cooldown to enable instant continuous evasion.
+        # 0. Overtake Cooldown: enforce settling before re-launching an overtake maneuver
+        # Prevents high-frequency chattering between states.
         now = self.get_clock().now()
-        is_any_obs_static = any(
-            (getattr(o, 'is_static', False) or (getattr(o, 'vs', 0.0) < 0.5))
-            for o in (self.obstacles or [])
-        )
-        if not is_any_obs_static and hasattr(self, 'last_ot_exit_time') and self.last_ot_exit_time is not None:
+        if hasattr(self, 'last_ot_exit_time') and self.last_ot_exit_time is not None:
             time_since_ot = (now - self.last_ot_exit_time).nanoseconds / 1e9
-            if time_since_ot < 0.8:
+            if time_since_ot < 0.40:
                 return False
 
         # 1. Must be in an approved overtaking sector
@@ -724,6 +753,10 @@ class StateMachine(Node):
 
         # Dynamic curvature feasibility across the runway
         # Static obstacles with a verified collision-free spline bypass raceline curvature lockout
+        is_any_obs_static = any(
+            (getattr(o, 'is_static', False) or (getattr(o, 'vs', 0.0) < 0.5))
+            for o in (self.obstacles or [])
+        )
         is_static_spline_ready = (is_any_obs_static or self._is_primary_obstacle_static) and self._check_availability_splini_wpts and self._check_ofree
         if not is_static_spline_ready:
             if not self._check_dynamic_track_feasibility(cur_idx, runway_wpnts=8, max_curv=0.65):
@@ -731,7 +764,7 @@ class StateMachine(Node):
 
         # 3. Must be within the decisive passing window
         # For static obstacles: initiate early (up to gb_horizon_m, default 4.5m) to avoid deceleration lag
-        # For dynamic opponents: wait for slipstream closing window (0.60m <= gap <= 3.60m)
+        # For dynamic opponents: wait for slipstream closing window (0.50m <= gap <= 3.60m)
         if not self.obstacles or self.cur_s is None or self.track_length is None:
             return False
 
@@ -739,8 +772,6 @@ class StateMachine(Node):
         opp_speed = 0.0
         is_static = False
         horizon_m = getattr(self.params, 'gb_horizon_m', 4.5)
-        # Adapt horizon to track length: ensure sufficient runway for pre_apex evasion ramp (~4.0m)
-        # while preventing triggering an entire quarter-lap early on tiny tracks.
         eff_horizon = min(horizon_m, max(3.8, 0.25 * self.track_length)) if (self.track_length and self.track_length > 0) else horizon_m
 
         for obs in self.obstacles:
@@ -749,10 +780,13 @@ class StateMachine(Node):
             obs_speed = getattr(obs, 'vs', 0.0)
             obs_is_static = getattr(obs, 'is_static', False) or (obs_speed < 0.5)
 
-            # Static obstacles can be passed within eff_horizon down through alongside (-2.5m)
-            # Moving opponents use the tactical slipstream window (0.40m to 3.60m)
-            max_gap = max(3.50, min(eff_horizon, 4.50)) if obs_is_static else min(3.60, eff_horizon)
-            min_gap = -2.50 if obs_is_static else 0.40
+            if obs_is_static:
+                min_gap = 0.35
+                max_gap = max(3.50, min(eff_horizon, 4.50))
+            else:
+                min_gap = 0.50
+                max_gap = min(3.60, eff_horizon)
+
             if min_gap <= s_rel <= max_gap:
                 obs_size = getattr(obs, 'size', 0.0)
                 if obs_size <= 0.0 and hasattr(obs, 's_start') and hasattr(obs, 's_end'):
@@ -801,35 +835,39 @@ class StateMachine(Node):
                     # Wrapping distance to check if in front
                     dist_to_obj = (obs_s - self.cur_s) % self.track_length
                     if dist_to_obj < horizon:
-                        # 1. Live alongside check: if ego is physically alongside the obstacle right now,
-                        # verify obstacle has not swerved laterally into ego's path
-                        ego_s_diff = abs((self.cur_s - obs_s + half_track) % self.track_length - half_track)
-                        obs_len = max(0.30, abs(getattr(obs, 's_end', obs_s) - getattr(obs, 's_start', obs_s)))
-                        if ego_s_diff < (obs_len / 2.0 + 0.20):
+                        # 1. Live alongside check: if ego is physically alongside the obstacle right now
+                        # during an active pass (ego has already established evasion offset |cur_d| > 0.25m)
+                        s_rel_bumper = (self.cur_s - obs_s + half_track) % self.track_length - half_track
+                        obs_half_len = max(0.20, abs(getattr(obs, 's_end', obs_s) - getattr(obs, 's_start', obs_s)) / 2.0)
+                        is_physically_overlapping = abs(s_rel_bumper) <= (obs_half_len + 0.20)
+                        if is_physically_overlapping and abs(self.cur_d) > 0.25:
                             ego_lat_clearance = abs(self.cur_d - obs.d_center)
-                            if ego_lat_clearance < 0.15:
+                            if ego_lat_clearance < 0.18:
                                 o_free = False
                                 self.get_logger().warn(
-                                    f"[HSM] O_FREE False: obstacle encroaching alongside ego (lat_diff: {ego_lat_clearance:.3f}m < 0.15m)",
+                                    f"[HSM] O_FREE False: obstacle encroaching alongside ego (lat_diff: {ego_lat_clearance:.3f}m < 0.18m)",
                                     throttle_duration_sec=1.0
                                 )
                                 break
 
-                        # 2. Apex clearance check: verify the planned avoidance path provides safe lateral passing distance
-                        peak_avoid = max(self.last_valid_avoidance_wpnts, key=lambda w: abs(w.d_m))
-                        obs_d_center = obs.d_center
-                        obs_rad = max(0.12, abs(getattr(obs, 'd_left', obs_d_center + 0.15) - getattr(obs, 'd_right', obs_d_center - 0.15)) / 2.0)
-                        effective_margin = min(float(self.params.lateral_width_ot_m), 0.12)
+                        # 2. Clearance check: verify the planned avoidance path provides safe lateral passing distance
+                        # Evaluate clearance against each obstacle using the spline waypoint closest to the obstacle's longitudinal position
+                        closest_w = min(self.last_valid_avoidance_wpnts, key=lambda w: abs((w.s_m - obs_s + half_track) % self.track_length - half_track))
+                        dist_s = abs((obs_s - closest_w.s_m + half_track) % self.track_length - half_track)
+                        if dist_s < 0.60:
+                            obs_d_center = obs.d_center
+                            obs_rad = max(0.12, abs(getattr(obs, 'd_left', obs_d_center + 0.15) - getattr(obs, 'd_right', obs_d_center - 0.15)) / 2.0)
+                            effective_margin = min(float(self.params.lateral_width_ot_m), 0.08)
 
-                        # Check peak clearance of the avoidance corridor plateau
-                        peak_clearance = abs(peak_avoid.d_m - obs_d_center) - obs_rad
-                        if peak_clearance < effective_margin:
-                            o_free = False
-                            self.get_logger().info(
-                                f"[HSM] O_FREE False: planned apex clearance ({peak_clearance:.3f} m) < safety margin ({effective_margin:.3f} m)",
-                                throttle_duration_sec=1.0
-                            )
-                            break
+                            # Check clearance of the avoidance path at the obstacle's exact location
+                            clearance = abs(closest_w.d_m - obs_d_center) - obs_rad
+                            if clearance < effective_margin:
+                                o_free = False
+                                self.get_logger().info(
+                                    f"[HSM] O_FREE False: planned clearance at s={obs_s:.2f} ({clearance:.3f} m) < safety margin ({effective_margin:.3f} m)",
+                                    throttle_duration_sec=1.0
+                                )
+                                break
             else:
                 o_free = True
             return o_free
@@ -879,20 +917,24 @@ class StateMachine(Node):
 
     @property
     def _check_availability_splini_wpts(self) -> bool:
-        if self.avoidance_wpnts is None:
-            return False
-        elif len(self.avoidance_wpnts.wpnts) == 0:
+        has_fresh_wpnts = (self.avoidance_wpnts is not None and len(getattr(self.avoidance_wpnts, 'wpnts', [])) > 0)
+        has_ttl_wpnts = (self.last_valid_avoidance_wpnts is not None and len(self.last_valid_avoidance_wpnts) > 0 and getattr(self, 'splini_ttl_counter', 0) > 0)
+        if not has_fresh_wpnts and not has_ttl_wpnts:
             return False
         # Say no to the ot line if the last switch was less than 0.75 seconds ago
         elif (
-            abs(time_to_float(self.avoidance_wpnts.header.stamp) - time_to_float(self.avoidance_wpnts.last_switch_time))
+            has_fresh_wpnts
+            and hasattr(self.avoidance_wpnts, 'header')
+            and hasattr(self.avoidance_wpnts, 'last_switch_time')
+            and abs(time_to_float(self.avoidance_wpnts.header.stamp) - time_to_float(self.avoidance_wpnts.last_switch_time))
             < self.params.splini_hyst_timer_sec
         ):
             self.get_logger().debug(f"Still too fresh into the switch...{abs(time_to_float(self.avoidance_wpnts.last_switch_time) - time_to_float(self.get_clock().now().to_msg()))}")
             return False
         else:
-            # If the splinis are valid update the last valid ones
-            self.last_valid_avoidance_wpnts = self.avoidance_wpnts.wpnts.copy()
+            # If fresh splinis are valid, update the last valid ones
+            if has_fresh_wpnts:
+                self.last_valid_avoidance_wpnts = self.avoidance_wpnts.wpnts.copy()
             return True
 
     @property
@@ -963,17 +1005,18 @@ class StateMachine(Node):
             return [self.glb_wpnts[(s_idx + i) % self.num_glb_wpnts] for i in range(self.params.n_loc_wpnts)]
 
         cur_s = (self.cur_s % self.track_length) if (self.cur_s is not None and self.track_length > 0) else 0.0
-        # Determine if avoidance spline wraps around the track end
-        wraps = avoid_wpnts[-1].s_m < avoid_wpnts[0].s_m
+        half_track = (self.track_length / 2.0) if self.track_length > 0 else 500.0
 
-        # Filter avoidance waypoints ahead of the car
-        if wraps:
-            ahead_avoid = [w for w in avoid_wpnts if w.s_m >= cur_s or w.s_m <= avoid_wpnts[-1].s_m]
-        else:
-            ahead_avoid = [w for w in avoid_wpnts if w.s_m >= cur_s]
+        # Filter avoidance waypoints ahead of the car using relative signed Frenet distance (handles track wrap)
+        ahead_avoid = []
+        for w in avoid_wpnts:
+            rel_s = (w.s_m - cur_s + half_track) % self.track_length - half_track
+            if rel_s >= -0.15:
+                ahead_avoid.append(w)
 
-        # If car is past the avoidance spline or empty, fallback to global
+        # If car is past the avoidance spline or empty, invalidate cache and fallback to global
         if len(ahead_avoid) == 0:
+            self.last_valid_avoidance_wpnts = None
             s_idx = self.get_closest_glb_wpnt_idx(cur_s)
             return [self.glb_wpnts[(s_idx + i) % self.num_glb_wpnts] for i in range(self.params.n_loc_wpnts)]
 

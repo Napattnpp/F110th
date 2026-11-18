@@ -71,15 +71,16 @@ def recovery_transition(state_machine: StateMachine) -> StateType:
 
     elif state_machine.state == StateType.RECOVERY_REVERSE:
         # Exit conditions to RECOVERY_ALIGN:
-        # 1. Front distance is clear (after at least 0.8s of reversing for Ackermann turning clearance)
+        # 1. Front distance is clear (after at least min_rev_time of reversing for Ackermann turning clearance)
         # 2. Rear distance is blocked (avoid crashing into opposite wall)
         # 3. Reverse timeout reached
-        if front_clear > p.recovery_front_safe_dist and substate_elapsed >= 0.8:
+        min_rev_time = getattr(p, "recovery_min_reverse_time", 1.8)
+        if front_clear > p.recovery_front_safe_dist and substate_elapsed >= min_rev_time:
             state_machine.get_logger().info(f"[RECOVERY] Front clearance restored ({front_clear:.2f}m). Moving to ALIGN.")
             state_machine.recovery_substate_start = now_sec
             return StateType.RECOVERY_ALIGN
 
-        if substate_elapsed >= 0.3 and rear_clear < p.recovery_rear_min_dist:
+        if substate_elapsed >= 0.5 and rear_clear < p.recovery_rear_min_dist:
             state_machine.get_logger().warn(f"[RECOVERY] Rear obstruction detected ({rear_clear:.2f}m). Stopping reverse, moving to ALIGN.")
             state_machine.recovery_substate_start = now_sec
             return StateType.RECOVERY_ALIGN
@@ -95,7 +96,7 @@ def recovery_transition(state_machine: StateMachine) -> StateType:
         # Stay in ALIGN (FTG mode stabilization) until recovery_align_time AND vehicle heading
         # is aligned with the track direction AND front clearance is restored.
         heading_ok = state_machine._check_heading_aligned
-        front_safe = front_clear >= getattr(p, 'recovery_front_safe_dist', 0.50)
+        front_safe = front_clear >= getattr(p, 'recovery_front_safe_dist', 0.70)
 
         # If front remains trapped against the barrier during ALIGN after 2.0s, re-engage reverse
         if substate_elapsed >= 2.0 and front_clear < 0.40:
@@ -116,6 +117,10 @@ def recovery_transition(state_machine: StateMachine) -> StateType:
                 state_machine.top_level_mode = TopLevelMode.NORMAL_RACING
                 state_machine.recovery_attempt_count = 0
                 state_machine.stuck_counter = 0
+                if getattr(state_machine, '_check_enemy_in_front', False):
+                    if getattr(state_machine, '_check_availability_splini_wpts', False) and getattr(state_machine, '_check_ot_sector', False):
+                        return StateType.OVERTAKE
+                    return StateType.FTGONLY
                 return StateType.GB_TRACK
             else:
                 state_machine.get_logger().warn(
@@ -245,7 +250,7 @@ def SpliniTrailingTransition(state_machine: StateMachine) -> StateType:
         # If we have been sitting around in TRAILING for a while then FTG
         if state_machine._check_ftg:
             return StateType.FTGONLY
-        if gb_free and state_machine._check_close_to_raceline:
+        if gb_free and not state_machine._check_enemy_in_front:
             return StateType.GB_TRACK
         elif state_machine._check_can_initiate_overtake:
             return StateType.OVERTAKE
@@ -264,40 +269,72 @@ def SpliniOvertakingTransition(state_machine: StateMachine) -> StateType:
         dwell_time = getattr(state_machine, 'state_dwell_time', 1.0)
         is_alongside = state_machine._check_alongside_obstacle
 
-        # 1. Primary Success Exit: Opponent is passed cleanly behind ego and path ahead is clear
+        # Check if avoidance waypoints are actually ahead of ego (not stale/behind)
+        has_avoid_ahead = False
+        if state_machine.last_valid_avoidance_wpnts is not None and len(state_machine.last_valid_avoidance_wpnts) > 0:
+            cur_s = (state_machine.cur_s % state_machine.track_length) if (state_machine.cur_s is not None and state_machine.track_length > 0) else 0.0
+            end_s = state_machine.last_valid_avoidance_wpnts[-1].s_m
+            half_t = (state_machine.track_length / 2.0) if state_machine.track_length else 500.0
+            s_diff_end = (cur_s - end_s + half_t) % state_machine.track_length - half_t
+            if s_diff_end < 0.20:
+                has_avoid_ahead = True
+
+        # 1. Minimum dwell time hysteresis: prevent high-frequency chatter during first 0.40s
+        # Hold OVERTAKE for at least 0.40s once committed to allow avoidance trajectory to take effect.
+        if dwell_time < 0.40 and (spline_valid or has_avoid_ahead or is_alongside):
+            return StateType.OVERTAKE
+
+        # 2. Primary Success Exit: Opponent is passed cleanly behind ego and path ahead is clear
         if state_machine._check_opponent_behind and not is_alongside and state_machine._check_gbfree and not state_machine._check_enemy_in_front:
             state_machine.last_valid_avoidance_wpnts = None
             return StateType.GB_TRACK
 
-        # 2. Secondary Success Exit: Raceline ahead is completely clear of obstacles
-        # CRITICAL: Never exit to GB_TRACK mid-maneuver while alongside an obstacle or actively passing!
-        if state_machine._check_gbfree and not state_machine._check_enemy_in_front and not is_alongside:
-            has_active_pass = False
+        # 3. Traversed Spline Completion Exit:
+        # If ego has driven cleanly past the end of the avoidance spline, is not alongside an obstacle,
+        # and has reconverged close to the raceline (|cur_d| < 0.20m or s_diff_end >= 0.50m).
+        if state_machine.last_valid_avoidance_wpnts is not None and len(state_machine.last_valid_avoidance_wpnts) > 0 and not is_alongside:
+            end_s = state_machine.last_valid_avoidance_wpnts[-1].s_m
+            cur_s = (state_machine.cur_s % state_machine.track_length) if (state_machine.cur_s is not None and state_machine.track_length > 0) else 0.0
             half_t = (state_machine.track_length / 2.0) if state_machine.track_length else 500.0
-            for o in (state_machine.obstacles or []):
-                r_s = (o.s_center - state_machine.cur_s + half_t) % state_machine.track_length - half_t
-                if -2.5 <= r_s <= 0.0:
-                    has_active_pass = True
-                    break
-            if not has_active_pass:
+            s_diff_end = (cur_s - end_s + half_t) % state_machine.track_length - half_t
+            cur_d = getattr(state_machine, 'cur_d', 0.0) or 0.0
+            reconverged = (abs(cur_d) < 0.20) or (s_diff_end >= 0.50)
+            if s_diff_end >= 0.20 and reconverged:
                 state_machine.last_valid_avoidance_wpnts = None
-                return StateType.GB_TRACK
+                if state_machine._check_gbfree and not state_machine._check_enemy_in_front:
+                    state_machine.get_logger().info("[OVERTAKE] Avoidance spline complete & raceline clear. Resuming GB_TRACK.")
+                    return StateType.GB_TRACK
+                else:
+                    state_machine.get_logger().info("[OVERTAKE] Avoidance spline complete, obstacle ahead. Transitioning to TRAILING.")
+                    return StateType.TRAILING
 
-        # 3. Sector Boundary Abort: Approaching corner/chicane without completing pass
+        # 4. Secondary Success Exit: Raceline ahead is completely clear of obstacles
+        # Only exit when no active avoidance path is ahead, not physically alongside/passing,
+        # and ego has actually rejoined near the raceline (|cur_d| < 0.20).
+        if not has_avoid_ahead and not is_alongside and state_machine._check_gbfree and not state_machine._check_enemy_in_front:
+            cur_d = getattr(state_machine, 'cur_d', 0.0) or 0.0
+            if abs(cur_d) < 0.20:
+                has_active_pass = False
+                half_t = (state_machine.track_length / 2.0) if state_machine.track_length else 500.0
+                for o in (state_machine.obstacles or []):
+                    r_s = (o.s_center - state_machine.cur_s + half_t) % state_machine.track_length - half_t
+                    if -2.5 <= r_s <= 0.0:
+                        has_active_pass = True
+                        break
+                if not has_active_pass:
+                    state_machine.last_valid_avoidance_wpnts = None
+                    return StateType.GB_TRACK
+
+        # 5. Sector Boundary Abort: Approaching corner/chicane without completing pass
         # Rejoin raceline immediately rather than carrying an offline spline into a narrow turn!
         # CRITICAL: Never abort while physically alongside an obstacle OR executing a collision-free avoidance spline!
-        if not in_ot_sector and not is_alongside and not spline_valid:
+        if not in_ot_sector and not is_alongside and not spline_valid and not has_avoid_ahead:
             state_machine.last_valid_avoidance_wpnts = None
             return StateType.GB_TRACK if (state_machine._check_gbfree and not state_machine._check_enemy_in_front) else StateType.TRAILING
 
-        # 4. Minimum dwell time hysteresis: prevent high-frequency chatter during first 0.35s
-        if dwell_time < 0.35 and (spline_valid or state_machine.last_valid_avoidance_wpnts is not None):
-            return StateType.OVERTAKE
-
-        # 5. Timeout / Stalled Maneuver Abort: Pass taking longer than allowable window
+        # 6. Timeout / Stalled Maneuver Abort: Pass taking longer than allowable window
         # Allow extra time if attacking a moving opponent (4.5 - 6.0s) or navigating from low speed.
         # CRITICAL: Never abort while physically alongside an obstacle!
-        # If the opponent is already behind or raceline is clear, return to GB_TRACK (never slam brakes in TRAILING!)
         is_dynamic_opp = any(
             getattr(o, 'vs', 0.0) >= 0.5 for o in (state_machine.obstacles or [])
         )
@@ -312,7 +349,7 @@ def SpliniOvertakingTransition(state_machine: StateMachine) -> StateType:
                 return StateType.GB_TRACK
             return StateType.TRAILING
 
-        # 6. Clearance Abort: Opponent encroaching onto corridor / safe clearance compromised
+        # 7. Clearance Abort: Opponent encroaching onto corridor / safe clearance compromised
         # Never abort to TRAILING while physically alongside an obstacle
         if not o_free and not is_alongside:
             state_machine.last_valid_avoidance_wpnts = None
@@ -320,8 +357,8 @@ def SpliniOvertakingTransition(state_machine: StateMachine) -> StateType:
                 return StateType.GB_TRACK
             return StateType.TRAILING
 
-        # Continue overtaking if corridor is valid, avoidance path is cached, or ego is alongside
-        if spline_valid or state_machine.last_valid_avoidance_wpnts is not None or is_alongside:
+        # Continue overtaking if corridor is valid, avoidance path is ahead, or ego is alongside
+        if (spline_valid and has_avoid_ahead) or is_alongside:
             return StateType.OVERTAKE
         else:
             state_machine.last_valid_avoidance_wpnts = None
@@ -338,6 +375,13 @@ def SpliniFTGOnlyTransition(state_machine: StateMachine) -> StateType:
     else:
         if state_machine._check_close_to_raceline and state_machine._check_gbfree:
             return StateType.GB_TRACK
+        elif state_machine._check_can_initiate_overtake or (state_machine._check_availability_splini_wpts and state_machine._check_ot_sector):
+            return StateType.OVERTAKE
+        elif state_machine._check_gbfree and not state_machine._check_enemy_in_front:
+            return StateType.GB_TRACK
+        elif state_machine.cur_vs is not None and state_machine.cur_vs >= state_machine.params.ftg_threshold_speed and state_machine._check_enemy_in_front:
+            # Vehicle has recovered speed; transition to structured TRAILING to allow clean spline planning
+            return StateType.TRAILING
         else:
             return StateType.FTGONLY
         
