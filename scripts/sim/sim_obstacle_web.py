@@ -12,10 +12,10 @@ Features:
 - Dual Obstacle Support:
     1. Static Obstacles (configurable size, Frenet s/d, Cartesian x/y).
     2. Dynamic Opponents (speed scaler, constant speed, trajectory path).
-- Live ROS 2 Publisher Bridge:
-    - Publishes to /perception/fake_obstacles (ObstacleArray)
-    - Publishes to /perception/dummy_obstacle_markers (MarkerArray for RViz)
-    - Subscribes to /car_state/odom for live ego car visualization
+- Live ROS 2 scenario bridge:
+    - Sensor mode publishes actor geometry to /sim/actors for Gym LiDAR/collision simulation.
+    - Oracle mode publishes known obstacles to /perception/fake_obstacles for planner-only tests.
+    - Publishes visualization markers and subscribes to /car_state/odom.
 - Standalone / Host Fallback: Runs on macOS host or in Docker without crashing.
 - Scenario Save/Load: Persists scenarios to JSON for automated replay.
 """
@@ -343,8 +343,11 @@ except ImportError:
     ROS_AVAILABLE = False
 
 class SimObstacleRosNode:
-    def __init__(self, store: ScenarioStore):
+    def __init__(self, store: ScenarioStore, mode: str = 'sensor'):
+        if mode not in ('sensor', 'oracle'):
+            raise ValueError("mode must be 'sensor' or 'oracle'")
         self.store = store
+        self.mode = mode
         self.node = None
         self.pub_obstacles = None
         self.pub_markers = None
@@ -364,13 +367,21 @@ class SimObstacleRosNode:
             if not rclpy.ok():
                 rclpy.init()
             self.node = Node('sim_obstacle_web_studio')
-            self.pub_obstacles = self.node.create_publisher(ObstacleArray, '/perception/fake_obstacles', 10)
+            self.pub_obstacles = None
+            self.pub_actors = None
+            if self.mode == 'sensor':
+                self.pub_actors = self.node.create_publisher(MarkerArray, '/sim/actors', 10)
+            else:
+                self.pub_obstacles = self.node.create_publisher(
+                    ObstacleArray, '/perception/fake_obstacles', 10
+                )
             self.pub_markers = self.node.create_publisher(MarkerArray, '/perception/dummy_obstacle_markers', 10)
             self.sub_odom = self.node.create_subscription(Odometry, '/car_state/odom', self._odom_cb, 10)
 
             timer_period = 0.05 # 20 Hz
             self.node.create_timer(timer_period, self._publish_cycle)
-            print("[INFO] ROS 2 Sim Obstacle Bridge active -> Publishing to /perception/fake_obstacles at 20 Hz")
+            output_topic = '/sim/actors' if self.mode == 'sensor' else '/perception/fake_obstacles'
+            print(f"[INFO] ROS 2 Sim Scenario Studio ({self.mode} mode) -> Publishing {output_topic} at 20 Hz")
             rclpy.spin(self.node)
         except Exception as e:
             print(f"[WARN] ROS 2 Bridge error: {e}. Falling back to standalone mode.")
@@ -407,7 +418,7 @@ class SimObstacleRosNode:
             del_mrk = Marker()
             del_mrk.header.stamp = obs_msg.header.stamp
             del_mrk.header.frame_id = 'map'
-            del_mrk.ns = 'sim_studio_obstacles'
+            del_mrk.ns = f'sim_studio_obstacles:{active_m}'
             del_mrk.id = r_id
             del_mrk.action = Marker.DELETE
             mrk_msg.markers.append(del_mrk)
@@ -416,7 +427,7 @@ class SimObstacleRosNode:
             del_all = Marker()
             del_all.header.stamp = obs_msg.header.stamp
             del_all.header.frame_id = 'map'
-            del_all.ns = 'sim_studio_obstacles'
+            del_all.ns = f'sim_studio_obstacles:{active_m}'
             del_all.action = Marker.DELETEALL
             mrk_msg.markers.append(del_all)
 
@@ -450,7 +461,7 @@ class SimObstacleRosNode:
             mrk = Marker()
             mrk.header.stamp = obs_msg.header.stamp
             mrk.header.frame_id = 'map'
-            mrk.ns = 'sim_studio_obstacles'
+            mrk.ns = f'sim_studio_obstacles:{active_m}'
             mrk.id = obs.id
             mrk.type = Marker.CUBE
             mrk.action = Marker.ADD
@@ -481,7 +492,10 @@ class SimObstacleRosNode:
                 mrk.color.b = 0.15
             mrk_msg.markers.append(mrk)
 
-        self.pub_obstacles.publish(obs_msg)
+        if self.pub_obstacles is not None:
+            self.pub_obstacles.publish(obs_msg)
+        if self.pub_actors is not None:
+            self.pub_actors.publish(mrk_msg)
         self.pub_markers.publish(mrk_msg)
 
 # -----------------------------------------------------------------------------
@@ -1808,6 +1822,10 @@ def main():
     parser = argparse.ArgumentParser(description="F1TENTH Web Sim Obstacle Studio")
     parser.add_argument("--port", type=int, default=8052, help="HTTP Server port (default: 8052)")
     parser.add_argument("--map", type=str, default="", help="Default map to load (auto-detected if omitted)")
+    parser.add_argument(
+        "--mode", choices=("sensor", "oracle"), default="sensor",
+        help="sensor: Gym ray-casts actors into /scan; oracle: publish known obstacles for planner-only tests",
+    )
     args = parser.parse_args()
 
     active_map = args.map if args.map else detected_map
@@ -1836,7 +1854,7 @@ def main():
     motion_thread.start()
 
     # Start ROS 2 Bridge if available
-    ros_bridge = SimObstacleRosNode(STORE)
+    ros_bridge = SimObstacleRosNode(STORE, mode=args.mode)
     ros_bridge.start()
 
     server = HTTPServer(('0.0.0.0', args.port), SimStudioHandler)

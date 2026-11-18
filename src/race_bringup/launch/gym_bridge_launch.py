@@ -153,6 +153,12 @@ def launch_setup(context, *args, **kwargs):
                 except Exception:
                     pass
 
+    maps_root = _find_repo_root() / 'assets' / 'maps'
+    try:
+        sim_map_name = map_yaml_path.parent.parent.relative_to(maps_root).as_posix()
+    except ValueError:
+        sim_map_name = map_yaml_path.parent.parent.name
+
     bridge_node = Node(
         package='f1tenth_gym_ros',
         executable='gym_bridge',
@@ -161,6 +167,7 @@ def launch_setup(context, *args, **kwargs):
             'use_sim_time': False,  # Always use real time for the bridge node
             'use_sim_time_bridge': use_sim_time, # Whether to internally use and publish sim time
             'map_path': str(map_yaml_path.with_suffix('')),
+            'sim_map_name': sim_map_name,
             'sx': sx,
             'sy': sy,
             'stheta': stheta,
