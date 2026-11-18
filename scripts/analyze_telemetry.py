@@ -2,8 +2,26 @@
 import json
 import time
 
+import os
+from pathlib import Path
+
+def _resolve_telemetry_path():
+    candidates = [
+        Path(os.environ.get("F110_TELEMETRY_PATH", "")),
+        Path(__file__).resolve().parent.parent / "out" / "obstacle_telemetry_live.jsonl",
+        Path.home() / "F110th" / "out" / "obstacle_telemetry_live.jsonl",
+        Path("/home/jetson/F110th/out/obstacle_telemetry_live.jsonl"),
+    ]
+    for c in candidates:
+        if c and c.exists():
+            return c
+    return Path(__file__).resolve().parent.parent / "out" / "obstacle_telemetry_live.jsonl"
+
 def analyze():
-    path = "/home/jetson/F110th/out/obstacle_telemetry_live.jsonl"
+    path = _resolve_telemetry_path()
+    if not path.exists():
+        print(f"[WARN] No telemetry file found at {path}. Run scripts/monitor_obstacle_run.py first.")
+        return
     with open(path) as f:
         records = [json.loads(line) for line in f]
 

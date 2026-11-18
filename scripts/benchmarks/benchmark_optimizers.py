@@ -22,11 +22,15 @@ repo_root = Path(__file__).resolve().parent.parent.parent
 sys.path.insert(0, str(repo_root))
 
 def load_map_waypoints(map_dir):
-    json_path = map_dir / "global_waypoints.json"
-    if not json_path.exists():
-        return None
-    with open(json_path, 'r') as f:
-        return json.load(f)
+    candidates = [
+        map_dir / "waypoints" / "global_waypoints.json",
+        map_dir / "global_waypoints.json",
+    ]
+    for p in candidates:
+        if p.exists():
+            with open(p, 'r') as f:
+                return json.load(f)
+    return None
 
 def compute_metrics(wpnts):
     if not wpnts:
@@ -62,7 +66,7 @@ def compute_metrics(wpnts):
 
 def run_benchmark():
     maps_root = repo_root / "assets" / "maps"
-    test_maps = ['test/f', 'test/JFR_racingv6', 'test/JFR_racingv5', 'rectangle1', 'track4', 'test/circle']
+    test_maps = ['TEST/BATCH_3/f', 'TEST/BATCH_3/JFR_racingv6', 'TEST/BATCH_3/JFR_racingv5', 'rectangle1', 'track4', 'ifac_roboracer']
     
     results = {}
     print("=" * 80)
@@ -110,7 +114,9 @@ def run_benchmark():
         if not data:
             continue
             
-        yaml_path = map_dir / f"{map_name}.yaml"
+        yaml_path = map_dir / "clean" / f"{map_name}.yaml"
+        if not yaml_path.exists():
+            yaml_path = map_dir / f"{map_name}.yaml"
         origin = [0.0, 0.0, 0.0]
         res = 0.05
         if yaml_path.exists():
@@ -118,7 +124,8 @@ def run_benchmark():
                 ydata = yaml.safe_load(f)
             origin = ydata.get('origin', [0.0, 0.0, 0.0])
             res = float(ydata.get('resolution', 0.05))
-            img_file = map_dir / ydata.get('image', f"{map_name}.png")
+            raw_img = ydata.get('image', f"{map_name}.png")
+            img_file = yaml_path.parent / raw_img
             if not img_file.exists():
                 img_file = map_dir / f"{map_name}_waypoint_gen.png"
             if img_file.exists():

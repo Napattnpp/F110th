@@ -4,6 +4,8 @@ from rclpy.node import Node
 import json
 import time
 import math
+import os
+from pathlib import Path
 from f110_msgs.msg import ObstacleArray
 from std_msgs.msg import String
 from ackermann_msgs.msg import AckermannDriveStamped
@@ -14,7 +16,11 @@ class ObstacleTelemetryRecorder(Node):
     def __init__(self):
         super().__init__('obstacle_telemetry_recorder')
         
-        self.output_path = "/home/jetson/F110th/out/obstacle_telemetry_live.jsonl"
+        repo_root = Path(__file__).resolve().parent.parent
+        default_dir = repo_root / "out" if repo_root.exists() else (Path.home() / "F110th" / "out")
+        out_dir = Path(os.environ.get("F110_OUTPUT_DIR", str(default_dir)))
+        out_dir.mkdir(parents=True, exist_ok=True)
+        self.output_path = str(out_dir / "obstacle_telemetry_live.jsonl")
         self.log_file = open(self.output_path, "a")
         
         # State caches
