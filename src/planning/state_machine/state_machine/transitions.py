@@ -71,10 +71,10 @@ def recovery_transition(state_machine: StateMachine) -> StateType:
 
     elif state_machine.state == StateType.RECOVERY_REVERSE:
         # Exit conditions to RECOVERY_ALIGN:
-        # 1. Front distance is clear (after at least 0.4s of reversing)
+        # 1. Front distance is clear (after at least 0.8s of reversing for Ackermann turning clearance)
         # 2. Rear distance is blocked (avoid crashing into opposite wall)
         # 3. Reverse timeout reached
-        if front_clear > p.recovery_front_safe_dist and substate_elapsed >= 0.4:
+        if front_clear > p.recovery_front_safe_dist and substate_elapsed >= 0.8:
             state_machine.get_logger().info(f"[RECOVERY] Front clearance restored ({front_clear:.2f}m). Moving to ALIGN.")
             state_machine.recovery_substate_start = now_sec
             return StateType.RECOVERY_ALIGN

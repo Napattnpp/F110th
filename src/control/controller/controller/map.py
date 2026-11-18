@@ -270,15 +270,15 @@ class MAP_Controller:
         opp_speed = float(self.opponent[2])
         if local_curv < 0.08:
             target_gap = max(1.50, self.trailing_gap - 0.50)
-            if self.gap_actual > 1.20 and opp_speed > 0.5:
-                # Tactical Slipstream Surge: allow ego to carry +0.8 m/s closing delta
+            if self.gap_actual > 2.50 and opp_speed > 0.5:
+                # Tactical Slipstream Surge: allow ego to carry closing delta only when far back
                 surge_speed = min(global_speed, max(opp_speed + 0.80, opp_speed * 1.15))
             else:
-                surge_speed = global_speed
+                surge_speed = min(global_speed, opp_speed + 0.20) if opp_speed > 0.5 else global_speed
         else:
             # In corners and chicanes, maintain conservative 2.0m buffer with zero surge
             target_gap = self.trailing_gap
-            surge_speed = global_speed
+            surge_speed = min(global_speed, opp_speed) if opp_speed > 0.5 else global_speed
 
         self.gap_should = target_gap
         self.gap_error = self.gap_should - self.gap_actual
@@ -309,6 +309,16 @@ class MAP_Controller:
                 min_crawl = float(np.clip(0.60 + 0.35 * (self.gap_actual - 1.30), 0.60, 1.40))
                 self.trailing_command = float(np.clip(raw_cmd, min_crawl, surge_speed))
         else:
+            # Dynamic Opponent Soft-Taper Cushion:
+            # When inside target_gap, strictly cap speed to prevent rear-ending the opponent
+            if self.gap_actual <= target_gap and opp_speed > 0.0:
+                safe_buffer = 0.60
+                if self.gap_actual <= safe_buffer:
+                    speed_cap = 0.0
+                else:
+                    taper = (self.gap_actual - safe_buffer) / (target_gap - safe_buffer)
+                    speed_cap = opp_speed * taper
+                raw_cmd = min(raw_cmd, speed_cap)
             self.trailing_command = float(np.clip(raw_cmd, 0, surge_speed))
 
         # If the opponent is lost/not visible and we are beyond target gap, cruise at blind trailing speed

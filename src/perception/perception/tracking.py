@@ -101,8 +101,9 @@ class Opponent_state:
         self.dynamic_kf.B = np.identity(4)
 
         filter_length = 5
-        self.vs_filt = np.zeros(filter_length)
-        self.vd_filt = np.zeros(filter_length)
+        self.filter_length = filter_length
+        self.vs_filt = None
+        self.vd_filt = None
 
     # --- defining some utility functions ---
     def residual_h(a,b):
@@ -171,14 +172,14 @@ class Opponent_state:
             self.avg_vs += v
         self.avg_vs /= len(self.vs_list)
 
-        self.vs_filt[0] = self.dynamic_kf.x[1]
-        self.vs_filt[1:] = self.vs_filt[:-1]  
-        self.vd_filt[0] = self.dynamic_kf.x[3]
-        self.vd_filt[1:] = self.vd_filt[:-1]
-
-        if(len(self.vs_list) >=10):
-            self.vs_list.pop(0)
-        self.vs_list.append(self.dynamic_kf.x[1])
+        if self.vs_filt is None:
+            self.vs_filt = np.full(self.filter_length, float(self.dynamic_kf.x[1]))
+            self.vd_filt = np.full(self.filter_length, float(self.dynamic_kf.x[3]))
+        else:
+            self.vs_filt = np.roll(self.vs_filt, 1)
+            self.vs_filt[0] = float(self.dynamic_kf.x[1])
+            self.vd_filt = np.roll(self.vd_filt, 1)
+            self.vd_filt[0] = float(self.dynamic_kf.x[3])
 
 # ---------------------------------------------------------------- 
 # create a class to define what are the properties of an obstacle
@@ -475,6 +476,7 @@ class StaticDynamic(Node):
         
         # Fake obstacles subscriber
         self.fake_obstacles = []
+        self.fake_obstacles_stamp = 0.0
         self.fake_obs_sub = self.create_subscription(
             ObstacleArray, '/perception/fake_obstacles', self.fake_obs_callback, 10)
 
@@ -1097,10 +1099,10 @@ class StaticDynamic(Node):
                 obs_msg.s_center = obs.measurments_s[-1] % self.track_length
                 obs_msg.d_center = obs.measurments_d[-1]
 
-            obs_msg.s_start = obs_msg.s_center-obs_msg.size/2 % self.track_length
-            obs_msg.s_end = obs_msg.s_center+obs_msg.size/2 % self.track_length
-            obs_msg.d_right = obs_msg.d_center-obs_msg.size/2
-            obs_msg.d_left = obs_msg.d_center+obs_msg.size/2
+            obs_msg.s_start = (obs_msg.s_center - obs_msg.size / 2.0) % self.track_length
+            obs_msg.s_end = (obs_msg.s_center + obs_msg.size / 2.0) % self.track_length
+            obs_msg.d_right = obs_msg.d_center - obs_msg.size / 2.0
+            obs_msg.d_left = obs_msg.d_center + obs_msg.size / 2.0
 
             if obs.staticFlag is None and self.publish_static:
                 obstacle_array.append(obs_msg)
@@ -1114,23 +1116,27 @@ class StaticDynamic(Node):
 
                 obs_msg.id = self.opponent_obstacle.id
                 obs_msg.size = self.opponent_obstacle.size
-                obs_msg.vs = np.mean(self.opponent_obstacle.vs_filt)
-                obs_msg.vd = np.mean(self.opponent_obstacle.vd_filt)
+                obs_msg.vs = float(np.mean(self.opponent_obstacle.vs_filt)) if self.opponent_obstacle.vs_filt is not None else 0.0
+                obs_msg.vd = float(np.mean(self.opponent_obstacle.vd_filt)) if self.opponent_obstacle.vd_filt is not None else 0.0
                 obs_msg.is_static = False
                 obs_msg.is_actually_a_gap = False
                 obs_msg.is_visible = True
                 obs_msg.s_center = self.opponent_obstacle.dynamic_kf.x[0] % self.track_length
                 obs_msg.d_center = self.opponent_obstacle.dynamic_kf.x[2]
-                obs_msg.s_start = obs_msg.s_center-obs_msg.size/2 % self.track_length
-                obs_msg.s_end = obs_msg.s_center+obs_msg.size/2 % self.track_length
-                obs_msg.d_right = obs_msg.d_center-obs_msg.size/2
-                obs_msg.d_left = obs_msg.d_center+obs_msg.size/2
+                obs_msg.s_start = (obs_msg.s_center - obs_msg.size / 2.0) % self.track_length
+                obs_msg.s_end = (obs_msg.s_center + obs_msg.size / 2.0) % self.track_length
+                obs_msg.d_right = obs_msg.d_center - obs_msg.size / 2.0
+                obs_msg.d_left = obs_msg.d_center + obs_msg.size / 2.0
 
                 obstacle_array.append(obs_msg)
                 
-        # Append fake obstacles
-        if hasattr(self, 'fake_obstacles'):
-            obstacle_array.extend(self.fake_obstacles)
+        # Append fake obstacles only if freshly updated within 0.5s (prevents zombie ghost obstacles)
+        now_mono = time.monotonic()
+        if hasattr(self, 'fake_obstacles') and hasattr(self, 'fake_obstacles_stamp'):
+            if (now_mono - self.fake_obstacles_stamp) <= 0.5:
+                obstacle_array.extend(self.fake_obstacles)
+            else:
+                self.fake_obstacles = []
             
         obstaclearray_temp.obstacles = obstacle_array
         self.estimated_obstacles_pub.publish(obstaclearray_temp)
@@ -1138,8 +1144,9 @@ class StaticDynamic(Node):
         self.raw_opponent_pub.publish(obstaclearray_temp)
 
     def fake_obs_callback(self, msg: ObstacleArray):
-        """Callback to store fake obstacles from state machine."""
-        self.fake_obstacles = msg.obstacles
+        """Callback to store fake obstacles with a freshness timestamp."""
+        self.fake_obstacles = list(msg.obstacles)
+        self.fake_obstacles_stamp = time.monotonic()
 
 
 def main():

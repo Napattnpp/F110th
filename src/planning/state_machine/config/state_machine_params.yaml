@@ -12,3 +12,12 @@ state_machine:
     ftg_threshold_speed: 0.35 # [m/s] TRAILING speed below which the fallback timer accumulates
     ftg_timer_sec: 2.0 # [s] time below ftg_threshold_speed in TRAILING before switching to FTGONLY
 
+    # Autonomous Crash Recovery parameters
+    enable_recovery: True
+    recovery_stop_time: 0.25
+    recovery_reverse_speed: -0.7
+    recovery_max_reverse_time: 2.2
+    recovery_align_time: 0.8
+    recovery_rear_min_dist: 0.20
+    recovery_front_safe_dist: 1.20
+

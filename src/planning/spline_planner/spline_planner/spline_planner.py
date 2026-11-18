@@ -679,10 +679,12 @@ class ObstacleSpliner(Node):
                 max_horizon = float(getattr(self, 'max_intercept_horizon', 1.5))
                 closing_speed = max(v_ego - v_opp, min_closing)
 
-                # Only predict forward intercept if ego is approaching from behind
-                # Once ego is alongside or ahead (delta_s_signed <= 0), intercept is reached (t_intercept = 0)
-                if (delta_s_signed > 0.0) and (v_ego > v_opp) and not is_static:
-                    t_intercept = float(np.clip(delta_s_signed / closing_speed, 0.0, max_horizon))
+                # Only predict forward intercept if ego is approaching from behind a dynamic opponent.
+                # When initiating an overtake from TRAILING (v_ego <= v_opp), ego will accelerate,
+                # so closing rate is at least min_pass_delta_v.
+                if (delta_s_signed > 0.0) and (v_opp > 0.3) and not is_static:
+                    expected_closing = max(v_ego - v_opp, float(getattr(self, 'min_pass_delta_v', 0.8)))
+                    t_intercept = float(np.clip(delta_s_signed / expected_closing, 0.0, max_horizon))
                 else:
                     t_intercept = 0.0
 
@@ -838,8 +840,12 @@ class ObstacleSpliner(Node):
                     if obs_sec is closest_obs:
                         continue
                     obs_len = max(0.30, abs(getattr(obs_sec, 's_end', obs_sec.s_center) - getattr(obs_sec, 's_start', obs_sec.s_center)))
+                    obs_sec_vs = 0.0 if getattr(obs_sec, 'is_static', False) else max(0.0, float(getattr(obs_sec, 'vs', 0.0)))
+                    v_ego_est = max(float(self.cur_vs or 1.5), 1.0)
                     for i in range(len(s_cand_wrapped)):
-                        dist_s = abs((s_cand_wrapped[i] - obs_sec.s_center + half_track) % self.gb_max_s - half_track)
+                        t_arrival = (i * spline_res) / v_ego_est
+                        obs_sec_s_pred = (obs_sec.s_center + obs_sec_vs * t_arrival) % self.gb_max_s if obs_sec_vs > 0.1 else obs_sec.s_center
+                        dist_s = abs((s_cand_wrapped[i] - obs_sec_s_pred + half_track) % self.gb_max_s - half_track)
                         if dist_s < (obs_len / 2.0 + 0.35):
                             if d_cand[i] > obs_sec.d_center:
                                 lat_gap = d_cand[i] - getattr(obs_sec, 'd_left', obs_sec.d_center)

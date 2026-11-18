@@ -480,20 +480,26 @@ class Controller(Node):
             self.opponent_s = None
             static_flag = False # If we have a Static and a Dynamic obstacle we prefer the dynamic
             closest_opp = self.track_length
+            best_opp = None
+            max_trailing_dist = min(15.0, self.track_length * 0.4)
+
             for obstacle in data.obstacles:
                 opponent_dist = (obstacle.s_start - self.position_in_map_frenet[0]) % self.track_length
-                if opponent_dist < closest_opp or (static_flag and not obstacle.is_static):
+                if opponent_dist > max_trailing_dist:
+                    continue  # Filter out wrap-around obstacles behind ego or far out of range
+
+                is_dyn_priority = static_flag and not obstacle.is_static and (opponent_dist <= closest_opp + 3.0)
+                if opponent_dist < closest_opp or is_dyn_priority:
                     closest_opp = opponent_dist
                     opponent_static = obstacle.is_static
                     opponent_s = obstacle.s_center
                     opponent_d = obstacle.d_center
                     opponent_vs = obstacle.vs
                     opponent_visible = obstacle.is_visible
-                    if opponent_static:
-                        static_flag = self.prioritize_dyn # Chosen Obstacle is static
-                    else:
-                        static_flag = False # Chosen obstacle is dynamic
-                    self.opponent = [opponent_s, opponent_d, opponent_vs, opponent_static, opponent_visible]
+                    static_flag = bool(self.prioritize_dyn and opponent_static)
+                    best_opp = [opponent_s, opponent_d, opponent_vs, opponent_static, opponent_visible]
+
+            self.opponent = best_opp
         else:
             self.opponent = None
 
@@ -649,11 +655,11 @@ class Controller(Node):
                 # Indices [0.55n:0.75n] are +13.5 to +67.5 deg (LEFT side)
                 right_mean = float(np.nanmean(self.scan.ranges[int(n*0.25):int(n*0.45)]))
                 left_mean = float(np.nanmean(self.scan.ranges[int(n*0.55):int(n*0.75)]))
-                # If left wall is closer (left_mean <= right_mean), reverse-steer left (+0.22)
+                # If left wall is closer (left_mean <= right_mean), reverse-steer left (+0.36)
                 # so the rear swings left and the front swings RIGHT into open space away from the left wall
-                steer = 0.22 if left_mean <= right_mean else -0.22
+                steer = 0.36 if left_mean <= right_mean else -0.36
             else:
-                steer = 0.22 if getattr(self, 'recovery_steer_dir', 1.0) >= 0 else -0.22
+                steer = 0.36 if getattr(self, 'recovery_steer_dir', 1.0) >= 0 else -0.36
             self.get_logger().info(f"[RECOVERY_REVERSE] Executing reverse maneuver (v={speed} m/s, steer={steer:.2f} rad)", throttle_duration_sec=0.5)
         elif self.state == "RECOVERY_ALIGN":
             speed, steer = self.ftg_cycle()
