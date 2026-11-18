@@ -722,9 +722,8 @@ class ObstacleSpliner(Node):
                 if self.last_ot_side != "":
                     candidate_sides = [self.last_ot_side]
             else:
-                preferred = self.last_ot_side if self.last_ot_side != "" else more_space
-                opposite_side = "right" if preferred == "left" else "left"
-                candidate_sides = [preferred, opposite_side]
+                opposite_side = "right" if more_space == "left" else "left"
+                candidate_sides = [more_space, opposite_side]
 
             # Publish visualization marker for the apex reference point
             mrk = self.xy_to_point(

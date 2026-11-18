@@ -667,10 +667,11 @@ class StateMachine(Node):
                 return False
             return True
 
+        sectors = getattr(self, 'ot_sectors', []) or []
         max_wp_idx = (len(self.glb_wpnts) - 1) if (hasattr(self, 'glb_wpnts') and self.glb_wpnts) else 0
-        for idx_s, sector in enumerate(getattr(self, 'ot_sectors', []) or []):
+        for idx_s, sector in enumerate(sectors):
             if sector['ot_flag']:
-                eff_end = max(sector['end'], max_wp_idx) if (idx_s == len(self.ot_sectors) - 1 and max_wp_idx > 0) else sector['end']
+                eff_end = max(sector['end'], max_wp_idx) if (idx_s == len(sectors) - 1 and max_wp_idx > 0) else sector['end']
                 if sector['start'] <= eff_end:
                     if sector['start'] <= cur_idx <= (eff_end + 1):
                         return True
@@ -860,12 +861,19 @@ class StateMachine(Node):
 
     @property
     def _check_enemy_in_front(self) -> bool:
+        if not self.obstacles or self.cur_s is None or not self.track_length:
+            return False
         horizon = self.params.gb_horizon_m  # Horizon in front of cur_s [m]
         if self.track_length and self.track_length > 0:
             horizon = min(horizon, max(2.5, 0.16 * self.track_length))
+        half_track = self.track_length / 2.0
         for obs in self.obstacles:
-            gap = (obs.s_start - self.cur_s) % self.track_length
-            if gap < horizon:
+            s_front = getattr(obs, 's_end', obs.s_center)
+            s_rear = getattr(obs, 's_start', obs.s_center)
+            rel_s_front = (s_front - self.cur_s + half_track) % self.track_length - half_track
+            rel_s_rear = (s_rear - self.cur_s + half_track) % self.track_length - half_track
+            # Obstacle extends ahead of ego front (rel_s_front > -0.2m) and is within forward horizon
+            if rel_s_front > -0.2 and rel_s_rear < horizon:
                 return True
         return False
 

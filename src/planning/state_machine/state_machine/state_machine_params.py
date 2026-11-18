@@ -216,10 +216,15 @@ class StateMachineParams:
         node.set_descriptor("ftg_threshold_speed", descriptor=descriptor)
         self.ftg_threshold_speed: float = node.get_parameter("ftg_threshold_speed").value
 
+        default_enable_ftg = False
         if node.has_parameter("ftg_disabled"):
-            raise ValueError(
-                "Unsupported parameter ftg_disabled; use enable_ftg_on_trailing_stall."
-            )
+            legacy_disabled = bool(node.get_parameter("ftg_disabled").value)
+            default_enable_ftg = not legacy_disabled
+            if hasattr(node, "get_logger"):
+                node.get_logger().warn(
+                    f"[state_machine_params] Deprecated parameter 'ftg_disabled' ({legacy_disabled}) detected; "
+                    f"mapping to enable_ftg_on_trailing_stall = {default_enable_ftg}."
+                )
 
         ftg_fallback_name = "enable_ftg_on_trailing_stall"
         descriptor = ParameterDescriptor(
@@ -230,7 +235,7 @@ class StateMachineParams:
         if node.has_parameter(ftg_fallback_name):
             node.set_descriptor(ftg_fallback_name, descriptor=descriptor)
         else:
-            node.declare_parameter(ftg_fallback_name, False, descriptor=descriptor)
+            node.declare_parameter(ftg_fallback_name, default_enable_ftg, descriptor=descriptor)
         self.enable_ftg_on_trailing_stall: bool = node.get_parameter(ftg_fallback_name).value
 
         # --- Qualifying mode parameters ---

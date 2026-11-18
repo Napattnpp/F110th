@@ -48,6 +48,35 @@ def test_overtake_lateral_error_initializes_nearest_waypoint():
     assert lateral_error == pytest.approx(np.hypot(0.1, 0.05))
 
 
+def test_pure_pursuit_overtake_lateral_error_initializes_nearest_waypoint():
+    """Verify PP_Controller initializes nearest waypoint on first OVERTAKE tick."""
+    pp = PP_Controller(
+        t_clip_min=0.5,
+        t_clip_max=5.0,
+        m_l1=0.2,
+        q_l1=1.0,
+        speed_lookahead=1.0,
+        lat_err_coeff=1.0,
+        acc_scaler_for_steer=1.0,
+        start_scale_speed=0.0,
+        end_scale_speed=10.0,
+        downscale_factor=0.0,
+        speed_scaler_for_steer=1.0,
+        steering_angle_limit=0.4,
+    )
+    pp.state = "OVERTAKE"
+    pp.position_in_map = np.array([[1.1, 0.05, 0.0]])
+    pp.waypoint_array_in_map = np.zeros((3, 8))
+    pp.waypoint_array_in_map[:, 0] = [0.0, 1.0, 2.0]
+    pp.waypoint_array_in_map[:, 1] = [0.0, 0.0, 0.0]
+    pp.idx_nearest_waypoint = None
+
+    _, lateral_error = pp.calc_lateral_error_norm()
+
+    assert pp.idx_nearest_waypoint == 1
+    assert lateral_error == pytest.approx(np.hypot(0.1, 0.05))
+
+
 def test_pure_pursuit_lookahead_no_backward_jump():
     """Verify that PP_Controller.waypoint_at_distance_before_car does not wrap backwards."""
     pp = PP_Controller(
