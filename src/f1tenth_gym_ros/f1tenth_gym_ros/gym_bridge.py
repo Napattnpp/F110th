@@ -380,6 +380,7 @@ class GymBridge(Node):
         # publishers
         self.ego_scan_pub = self.create_publisher(LaserScan, ego_scan_topic, 10)
         self.ego_odom_pub = self.create_publisher(Odometry, ego_odom_topic, 10)
+        self.ego_collision_pub = self.create_publisher(Bool, '/sim/ego_collision', 10)
         self.ego_drive_published = False
         if num_agents == 2:
             self.opp_scan_pub = self.create_publisher(LaserScan, opp_scan_topic, 10)
@@ -640,6 +641,9 @@ class GymBridge(Node):
 
     def _update_sim_state(self):
         sim_state = self.env.unwrapped.sim.state
+        self.ego_collision = bool(self.env.unwrapped.sim.collisions[0])
+        if hasattr(self, 'ego_collision_pub'):
+            self.ego_collision_pub.publish(Bool(data=self.ego_collision))
         scans = sim_state.scans
         poses = sim_state.poses
         std_state = sim_state.standard_state

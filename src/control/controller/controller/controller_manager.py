@@ -563,17 +563,7 @@ class Controller(Node):
             self.get_logger().warning("[controller_manager] Received no local wpnts. STOPPING!!")
             speed = 0.0
             steering_angle = 0.0
-        self.map_controller.flag1 = False
-        
-        # Publish PID data of the Trailing controller for tuning
-        if self.map_controller.flag1 == True:
-            pid_msg = self.create_pid_msg(self.map_controller.gap_should, 
-                                            self.map_controller.gap, 
-                                            self.map_controller.gap_error, 
-                                            self.map_controller.v_diff, 
-                                            self.map_controller.i_gap, 
-                                            self.map_controller.trailing_command)
-            self.gap_data.publish(pid_msg)
+        self.publish_trailing_metrics(self.map_controller)
             
         return speed, steering_angle
     
@@ -597,18 +587,26 @@ class Controller(Node):
             self.get_logger().warning("[controller_manager] Received no local wpnts. STOPPING!!")
             speed = 0.0
             steering_angle = 0.0
-        self.pp_controller.flag1 = False
-        
-        # Publish PID data of the Trailing controller for tuning
-        if self.pp_controller.flag1 == True:
-            pid_msg = self.create_pid_msg(self.pp_controller.gap_should, 
-                                            self.pp_controller.gap, 
-                                            self.pp_controller.gap_error, 
-                                            self.pp_controller.v_diff, 
-                                            self.pp_controller.i_gap, 
-                                            self.pp_controller.trailing_command)
-            self.gap_data.publish(pid_msg)
+        self.publish_trailing_metrics(self.pp_controller)
         return speed, steering_angle
+
+    def publish_trailing_metrics(self, controller):
+        """Publish the computed gap-controller values while actively trailing."""
+        if self.state not in ("TRAILING", "StateType.TRAILING") or self.opponent is None:
+            return
+
+        values = (
+            controller.gap_should,
+            controller.gap,
+            controller.gap_error,
+            controller.v_diff,
+            controller.i_gap,
+            controller.trailing_command,
+        )
+        if any(value is None or not np.isfinite(float(value)) for value in values):
+            return
+
+        self.gap_data.publish(self.create_pid_msg(*values))
 
     def ftg_cycle(self):
         if self.ftg_controller is None:

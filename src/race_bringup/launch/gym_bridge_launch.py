@@ -30,6 +30,7 @@ from launch.conditions import IfCondition, LaunchConfigurationEquals
 from launch.substitutions import Command, LaunchConfiguration
 from launch_ros.actions import Node
 from ament_index_python.packages import get_package_share_directory
+from race_bringup.sim_start_pose import select_start_pose
 
 
 def _resolve_yaml_path(base_path: pathlib.Path) -> pathlib.Path:
@@ -120,38 +121,22 @@ def launch_setup(context, *args, **kwargs):
     if foxglove_target_default not in ('browser', 'studio'):
         raise ValueError("config/foxglove/target must be either 'browser' or 'studio'.")
 
-    # Auto-resolve initial pose from track raceline/centerline if default (0, 0)
+    trajectory_type = LaunchConfiguration('trajectory_type').perform(context)
+
+    # Auto-resolve the start pose from the trajectory the global planner publishes.
     sx = float(bridge_params.get('sx', 0.0))
     sy = float(bridge_params.get('sy', 0.0))
     stheta = float(bridge_params.get('stheta', 0.0))
     if sx == 0.0 and sy == 0.0:
-        map_parent = map_yaml_path.parent
-        # Try clean/../waypoints or clean/../raceline or map_dir
-        map_dirs = [map_parent.parent, map_parent]
-        candidates = []
-        for md in map_dirs:
-            candidates.extend(list((md / 'raceline').glob('*.csv')))
-            candidates.extend(list((md / 'waypoints').glob('*raceline*.csv')))
-            candidates.extend(list((md / 'centerline').glob('*.csv')))
-            candidates.extend(list(md.glob('*.csv')))
-        for c in candidates:
-            if c.exists():
-                try:
-                    with open(c, 'r') as cf:
-                        for line in cf:
-                            line = line.strip()
-                            if line.startswith('#') or not line or 'x_m' in line:
-                                continue
-                            parts = [p.strip() for p in (line.split(';') if ';' in line else line.split(','))]
-                            if len(parts) >= 4:
-                                sx = float(parts[1])
-                                sy = float(parts[2])
-                                stheta = float(parts[3])
-                                break
-                    if sx != 0.0 or sy != 0.0:
-                        break
-                except Exception:
-                    pass
+        map_dir = map_yaml_path.parent.parent
+        waypoint_file = map_dir / 'waypoints' / 'global_waypoints.json'
+        if not waypoint_file.is_file():
+            raise FileNotFoundError(
+                f"Cannot resolve simulator start pose: missing {waypoint_file}"
+            )
+        with waypoint_file.open('r') as waypoint_stream:
+            waypoint_document = yaml.safe_load(waypoint_stream)
+        sx, sy, stheta = select_start_pose(waypoint_document, trajectory_type)
 
     maps_root = _find_repo_root() / 'assets' / 'maps'
     try:
@@ -383,6 +368,11 @@ def generate_launch_description():
             'map_name',
             default_value='',
             description='Name or path of target map (e.g. ifac_roboracer)'
+        ),
+        DeclareLaunchArgument(
+            'trajectory_type',
+            default_value='minimum_curvature',
+            description='Trajectory used for simulator start pose and global waypoint publishing'
         ),
         DeclareLaunchArgument(
             'launch_map_server',

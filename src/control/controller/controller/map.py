@@ -359,6 +359,11 @@ class MAP_Controller:
         """
         if self.state in ("OVERTAKE", "StateType.OVERTAKE") and self.waypoint_array_in_map is not None and len(self.waypoint_array_in_map) > 0:
             # Measure tracking error relative to the active avoidance path
+            # Recompute this index first: on the first OVERTAKE control tick it
+            # is still None, and NumPy treats arr[None, :2] as a new dimension.
+            self.idx_nearest_waypoint = self.nearest_waypoint(
+                self.position_in_map[0, :2], self.waypoint_array_in_map[:, :2]
+            )
             closest_pt = self.waypoint_array_in_map[self.idx_nearest_waypoint, :2]
             lateral_error = float(np.linalg.norm(self.position_in_map[0, :2] - closest_pt))
         else:
@@ -468,4 +473,4 @@ class MAP_Controller:
         if final_dist > 1e-6:
             rem_dist = distance - accumulated_dist
             return p_last + (rem_dist / final_dist) * final_dir
-        return np.array(p_last) 
+        return np.array(p_last)

@@ -17,10 +17,10 @@ import rclpy
 from rclpy.node import Node
 from rclpy.qos import QoSProfile, ReliabilityPolicy, HistoryPolicy
 
-from std_msgs.msg import String
+from std_msgs.msg import Bool, String
 from nav_msgs.msg import Odometry
 from sensor_msgs.msg import LaserScan
-from f110_msgs.msg import LapData, ObstacleArray
+from f110_msgs.msg import LapData, ObstacleArray, PidData
 
 
 class RacingPerformanceEvaluator(Node):
@@ -49,10 +49,14 @@ class RacingPerformanceEvaluator(Node):
         self.lap_times = []      # list of lap times in seconds
         self.completed_laps = 0
         self.lateral_errors = [] # lateral error d (in meters) while in GB_TRACK
+        # (center gap, target gap, gap error, commanded speed, measured speed)
+        self.trailing_samples = []
 
         # Safety & Collision tracking
         self.min_scan_dist = float('inf')
         self.wall_breach_count = 0
+        self.collision_events = 0
+        self.collision_active = False
         self.recovery_triggers = 0
         self.in_recovery = False
 
@@ -69,6 +73,8 @@ class RacingPerformanceEvaluator(Node):
         self.create_subscription(Odometry, '/car_state/frenet/odom', self.odom_cb, qos_sensor)
         self.create_subscription(LaserScan, '/scan', self.scan_cb, qos_sensor)
         self.create_subscription(ObstacleArray, '/perception/obstacles', self.obs_cb, qos_sensor)
+        self.create_subscription(PidData, '/trailing/gap_data', self.trailing_cb, qos_reliable)
+        self.create_subscription(Bool, '/sim/ego_collision', self.collision_cb, qos_reliable)
 
         # Sampling timer at 20 Hz
         self.start_time = time.time()
@@ -107,6 +113,24 @@ class RacingPerformanceEvaluator(Node):
 
     def obs_cb(self, msg: ObstacleArray):
         pass
+
+    def collision_cb(self, msg: Bool):
+        active = bool(msg.data)
+        if active and not self.collision_active:
+            self.collision_events += 1
+            self.get_logger().error(
+                f"[SIM COLLISION] Gym reported ego contact #{self.collision_events} "
+                f"at s={self.current_s:.2f}m, d={self.current_d:+.2f}m, "
+                f"v={self.current_v:.2f}m/s, state={self.current_state}"
+            )
+        self.collision_active = active
+
+    def trailing_cb(self, msg: PidData):
+        if self.current_state != "TRAILING":
+            return
+        values = (msg.actual, msg.should, msg.error, msg.input, self.current_v)
+        if np.all(np.isfinite(values)):
+            self.trailing_samples.append(tuple(float(value) for value in values))
 
     def sample_telemetry(self):
         t = time.time()
@@ -206,12 +230,28 @@ def run_evaluation(target_laps=4, max_duration=60.0):
 
         # 3. Collision & Safety Metrics
         print("\n--- 3. SAFETY & COLLISION METRICS ---")
-        print(f"  • Min LiDAR Wall Clearance:    {node.min_scan_dist:.2f} m  {'✅ SAFE (>= 0.18m)' if node.min_scan_dist >= 0.18 else '⚠️ CLOSE GRAZE'}")
-        print(f"  • Severe Wall Impacts:         {node.wall_breach_count}")
+        print(f"  • Minimum LiDAR Range (all):    {node.min_scan_dist:.2f} m")
+        print(f"  • Close-Range Scan Samples:     {node.wall_breach_count} (range < 0.14 m while moving; not a contact count)")
+        print(f"  • Gym Contact Events:           {node.collision_events}")
         print(f"  • Crash Recovery Sequences:    {node.recovery_triggers}  {'✅ ZERO CRASHES' if node.recovery_triggers == 0 else '❌ HAS RECOVERIES'}")
 
-        # 4. Overtaking Effectiveness
-        print("\n--- 4. OVERTAKING EFFICIENCY & OPPORTUNITY SELECTION ---")
+        # 4. Trailing gap and speed behavior (gaps are Frenet center-to-center).
+        print("\n--- 4. TRAILING GAP & SPEED ---")
+        if node.trailing_samples:
+            trailing = np.asarray(node.trailing_samples)
+            gap, target_gap, gap_error, commanded_v, measured_v = trailing.T
+            print(f"  • Trailing samples:            {len(trailing)}")
+            print(f"  • Center gap min / mean:       {np.min(gap):.2f} / {np.mean(gap):.2f} m")
+            print(f"  • Target gap mean:             {np.mean(target_gap):.2f} m")
+            print(f"  • Gap error mean:              {np.mean(gap_error):+.2f} m")
+            print(f"  • Command speed min / mean:    {np.min(commanded_v):.2f} / {np.mean(commanded_v):.2f} m/s")
+            print(f"  • Measured speed min / mean:   {np.min(measured_v):.2f} / {np.mean(measured_v):.2f} m/s")
+            print(f"  • Near-zero command samples:   {np.count_nonzero(commanded_v <= 0.05)}")
+        else:
+            print("  • No trailing telemetry samples recorded.")
+
+        # 5. Overtaking Effectiveness
+        print("\n--- 5. OVERTAKING EFFICIENCY & OPPORTUNITY SELECTION ---")
         print(f"  • Overtakes Initiated:         {node.overtake_attempts}")
         print(f"  • Passes Successfully Made:    {node.overtake_successes}")
         success_rate = (node.overtake_successes / max(1, node.overtake_attempts)) * 100.0 if node.overtake_attempts > 0 else 100.0
@@ -219,8 +259,8 @@ def run_evaluation(target_laps=4, max_duration=60.0):
         if node.overtake_durations:
             print(f"  • Avg Pass Maneuver Duration:  {np.mean(node.overtake_durations):.2f} s (Min: {np.min(node.overtake_durations):.2f}s, Max: {np.max(node.overtake_durations):.2f}s)")
 
-        # 5. Raceline Tracking Accuracy
-        print("\n--- 5. RACELINE TRACKING ACCURACY (GB_TRACK Mode) ---")
+        # 6. Raceline Tracking Accuracy
+        print("\n--- 6. RACELINE TRACKING ACCURACY (GB_TRACK Mode) ---")
         if node.lateral_errors:
             errors_cm = np.array(node.lateral_errors) * 100.0
             rmse_cm = float(np.sqrt(np.mean(errors_cm ** 2)))

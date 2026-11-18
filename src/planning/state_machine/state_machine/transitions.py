@@ -107,7 +107,9 @@ def recovery_transition(state_machine: StateMachine) -> StateType:
             state_machine._evaluate_recovery_steer_dir()
             return StateType.RECOVERY_REVERSE
 
-        if substate_elapsed >= p.recovery_align_time and ((heading_ok and front_safe) or substate_elapsed >= 3.0):
+        # The time fallback may relax heading alignment, but it must never bypass
+        # the front-clearance safety gate when returning to normal racing.
+        if substate_elapsed >= p.recovery_align_time and front_safe and (heading_ok or substate_elapsed >= 3.0):
             # Localization Health Gate: verify particle filter covariance has converged
             if state_machine._check_localization_healthy:
                 state_machine.get_logger().info("[RECOVERY] Recovery sequence complete, front clear and vehicle aligned! Resuming NORMAL_RACING.")

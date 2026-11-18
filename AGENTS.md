@@ -57,3 +57,28 @@ If you or the user conceive a new experimental algorithm (e.g. adaptive lookahea
 - **Do not** pollute production configs or master docs directly.
 - Stage the idea in [Babel/notes/inbox.md](file:///Users/napat/Developer/Babel/notes/inbox.md) under `[HYPOTHESIS]` or `[PROPOSAL]`.
 - Promote to [Babel/docs/DECISIONS.md](file:///Users/napat/Developer/Babel/docs/DECISIONS.md) only after empirical validation.
+
+---
+
+## 5. Git Hygiene & Commit Standards (Mandatory for All Agents)
+
+Any commit produced by an AI agent must strictly adhere to the project's commit rules:
+1. **Conventional Commit Prefixes**: Every commit message must begin with an approved lowercase prefix followed by an optional scope in parentheses:
+   - `fix(...)`: Bug fixes (e.g. `fix(control): resolve overtake nearest-waypoint None index`)
+   - `feat(...)`: New functionality (e.g. `feat(sim): add simulated obstacle raycasting to /sim/actors`)
+   - `docs(...)`: Documentation updates in Babel or markdown records
+   - `test(...)`: Unit tests and mock fixtures
+   - `refactor(...)`: Code refactoring without behavior changes
+   - `chore(...)`: Dependency, asset, or build system adjustments
+2. **Never Commit Vague Summaries**: Vague messages like `Update code`, `Update racing stack`, or `Fix problems` are strictly forbidden.
+3. **Non-Destructive Guarantee**: Never delete existing maps (`assets/maps/*`), test suites, or configuration files without explicit user consent and an ADR.
+
+---
+
+## 6. Token Efficiency & Agent Safety Guardrails
+
+To prevent run-away token expenditure and infinite testing loops:
+1. **No Autonomous Multi-Lap Benchmarking Loops**: Do not execute recurring multi-lap simulation scripts (`evaluate_racing_performance.py`, `profile_latency.py`) in an agent turn without explicit user request.
+2. **Prevent Simulator Cache Contamination**: Always confirm Gym and H2H nodes are cleanly restarted before evaluating scenario obstacles. Stopping the publisher does NOT clear `tracking.py`'s cached obstacle memory.
+3. **Parameter Single-Source Verification**: Before tuning parameters via YAML, always check the Python class `__init__` constructor defaults to ensure the parameter is not being overridden.
+4. **Surgical Diffs**: Keep modifications tightly scoped to the files required for the task. Do not rewrite unrelated components or introduce heavy external tools.

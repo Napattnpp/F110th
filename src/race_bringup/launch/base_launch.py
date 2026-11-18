@@ -92,7 +92,8 @@ def generate_launch_description():
             IncludeLaunchDescription(
                 f1tenth_gym_source,
                 launch_arguments={
-                    'map_name': LaunchConfiguration('map_name')
+                    'map_name': LaunchConfiguration('map_name'),
+                    'trajectory_type': LaunchConfiguration('trajectory_type')
                 }.items()
             )
         )

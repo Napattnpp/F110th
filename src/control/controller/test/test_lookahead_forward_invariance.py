@@ -32,6 +32,22 @@ def test_map_controller_lookahead_no_backward_jump():
     assert pt2[0] > waypoints[70, 0], "Lookahead point must strictly remain ahead of car position"
 
 
+def test_overtake_lateral_error_initializes_nearest_waypoint():
+    """The first OVERTAKE cycle must handle an unset nearest-waypoint index."""
+    mc = make_map_controller()
+    mc.state = "OVERTAKE"
+    mc.position_in_map = np.array([[1.1, 0.05, 0.0]])
+    mc.waypoint_array_in_map = np.zeros((3, 8))
+    mc.waypoint_array_in_map[:, 0] = [0.0, 1.0, 2.0]
+    mc.waypoint_array_in_map[:, 1] = [0.0, 0.0, 0.0]
+    mc.idx_nearest_waypoint = None
+
+    _, lateral_error = mc.calc_lateral_error_norm()
+
+    assert mc.idx_nearest_waypoint == 1
+    assert lateral_error == pytest.approx(np.hypot(0.1, 0.05))
+
+
 def test_pure_pursuit_lookahead_no_backward_jump():
     """Verify that PP_Controller.waypoint_at_distance_before_car does not wrap backwards."""
     pp = PP_Controller(
