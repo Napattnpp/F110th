@@ -26,7 +26,7 @@ import time
 import rclpy
 from rclpy.node import Node
 from rosgraph_msgs.msg import Clock
-from std_msgs.msg import Bool
+from std_msgs.msg import Bool, String
 
 from sensor_msgs.msg import LaserScan
 from visualization_msgs.msg import Marker, MarkerArray
@@ -38,6 +38,7 @@ from geometry_msgs.msg import TransformStamped
 from geometry_msgs.msg import Transform
 from geometry_msgs.msg import Quaternion
 from ackermann_msgs.msg import AckermannDriveStamped
+from f110_msgs.msg import Obstacle, ObstacleArray, WpntArray
 from tf2_ros import TransformBroadcaster
 from ament_index_python.packages import get_package_share_directory
 
@@ -184,6 +185,7 @@ class GymBridge(Node):
         self.declare_parameter('scan_angle_max', 135.0)
         self.declare_parameter('map_path', 'ifac_roboracer')
         self.declare_parameter('sim_map_name', '')
+        self.declare_parameter('oracle_mode', False)
         self.declare_parameter('map_img_ext', '.png')
         self.declare_parameter('num_agent', 1)
         self.declare_parameter('sx', 0.0)
@@ -327,6 +329,12 @@ class GymBridge(Node):
         self.ego_requested_speed = 0.0
         self.ego_steer = 0.0
         self.ego_collision = False
+        self.ego_collision_source = "none"
+        self.oracle_mode = bool(self.get_parameter('oracle_mode').value)
+        self.oracle_wpnts_xy = None
+        self.oracle_wpnts_s = None
+        self.oracle_wpnts_psi = None
+        self.oracle_track_len = 0.0
         ego_scan_topic = self.get_parameter('ego_scan_topic').value
         ego_drive_topic = self.get_parameter('ego_drive_topic').value
         self.angle_min = self.lidar_cfg.angle_min
@@ -380,6 +388,12 @@ class GymBridge(Node):
         # publishers
         self.ego_scan_pub = self.create_publisher(LaserScan, ego_scan_topic, 10)
         self.ego_odom_pub = self.create_publisher(Odometry, ego_odom_topic, 10)
+        self.ego_collision_pub = self.create_publisher(Bool, '/sim/ego_collision', 10)
+        self.ego_collision_source_pub = self.create_publisher(String, '/sim/collision_source', 10)
+        self.oracle_pub = None
+        if self.oracle_mode:
+            self.oracle_pub = self.create_publisher(ObstacleArray, '/perception/fake_obstacles', 10)
+            self.create_subscription(WpntArray, '/global_waypoints', self._oracle_wpnts_cb, 10)
         self.ego_drive_published = False
         if num_agents == 2:
             self.opp_scan_pub = self.create_publisher(LaserScan, opp_scan_topic, 10)
@@ -478,10 +492,13 @@ class GymBridge(Node):
         self._apply_virtual_actors()
 
     def _apply_virtual_actors(self):
-        actors = np.asarray(list(self.virtual_actors.values()), dtype=np.float64)
-        if actors.size == 0:
-            actors = np.empty((0, 5), dtype=np.float64)
-        self.env.unwrapped.sim.set_virtual_obstacles(actors)
+        if not self.virtual_actors:
+            self.env.unwrapped.sim.set_virtual_obstacles(np.empty((0, 5), dtype=np.float64))
+            return
+        keys = list(self.virtual_actors.keys())
+        poses = np.asarray([self.virtual_actors[k] for k in keys], dtype=np.float64)
+        actor_ids = [str(k[1]) for k in keys]
+        self.env.unwrapped.sim.set_virtual_obstacles(poses, actor_ids=actor_ids)
 
     def _refresh_virtual_actors(self):
         if (
@@ -632,11 +649,90 @@ class GymBridge(Node):
             opp_scan.ranges = self.opp_scan
             self.opp_scan_pub.publish(opp_scan)
 
-        # pub tf
+        # pub tf and collision state
+        self.ego_collision_pub.publish(Bool(data=bool(self.ego_collision)))
+        self.ego_collision_source_pub.publish(String(data=str(self.ego_collision_source)))
+        if self.oracle_mode and self.oracle_pub is not None:
+            self._publish_oracle_obstacles(ts)
         self._publish_odom(ts)
         self._publish_transforms(ts)
         self._publish_laser_transforms(ts)
         self._publish_wheel_transforms(ts)
+
+    def _oracle_wpnts_cb(self, msg: WpntArray):
+        if self.oracle_wpnts_xy is not None or not msg.wpnts:
+            return
+        self.oracle_wpnts_xy = np.asarray([(w.x_m, w.y_m) for w in msg.wpnts], dtype=np.float64)
+        self.oracle_wpnts_s = np.asarray([w.s_m for w in msg.wpnts], dtype=np.float64)
+        self.oracle_wpnts_psi = np.asarray([w.psi_rad for w in msg.wpnts], dtype=np.float64)
+        self.oracle_track_len = float(self.oracle_wpnts_s[-1] + 0.1) if len(self.oracle_wpnts_s) > 0 else 1000.0
+
+    def _project_frenet(self, x: float, y: float):
+        d2 = (self.oracle_wpnts_xy[:, 0] - x) ** 2 + (self.oracle_wpnts_xy[:, 1] - y) ** 2
+        idx = int(np.argmin(d2))
+        wx, wy = self.oracle_wpnts_xy[idx]
+        psi = float(self.oracle_wpnts_psi[idx])
+        s = float(self.oracle_wpnts_s[idx])
+        dx, dy = x - wx, y - wy
+        d = float(-dx * np.sin(psi) + dy * np.cos(psi))
+        s = float((s + dx * np.cos(psi) + dy * np.sin(psi)) % self.oracle_track_len)
+        return s, d, psi
+
+    def _publish_oracle_obstacles(self, ts):
+        if self.oracle_wpnts_xy is None:
+            return
+        msg = ObstacleArray()
+        msg.header.stamp = ts
+        msg.header.frame_id = 'frenet'
+
+        # 1. Static/scenario virtual actors (independent of num_agent)
+        for idx, actor in enumerate(self.env.unwrapped.sim.virtual_obstacles):
+            s, d, _ = self._project_frenet(float(actor[0]), float(actor[1]))
+            size = float(max(actor[3], actor[4]))
+            obs = Obstacle()
+            obs.id = idx + 100
+            obs.s_center = s
+            obs.d_center = d
+            obs.s_start = (s - size / 2.0) % self.oracle_track_len
+            obs.s_end = (s + size / 2.0) % self.oracle_track_len
+            obs.d_left = d + size / 2.0
+            obs.d_right = d - size / 2.0
+            obs.size = size
+            obs.vs = 0.0
+            obs.vd = 0.0
+            obs.is_static = True
+            obs.is_visible = True
+            obs.is_actually_a_gap = False
+            msg.obstacles.append(obs)
+
+        # 2. Native opponent vehicle if num_agent == 2
+        if self.has_opp:
+            s, d, psi = self._project_frenet(self.opp_pose[0], self.opp_pose[1])
+            opp_yaw = self.opp_pose[2]
+            # opp_speed[0], opp_speed[1] are in opp body frame
+            vx_w = self.opp_speed[0] * np.cos(opp_yaw) - self.opp_speed[1] * np.sin(opp_yaw)
+            vy_w = self.opp_speed[0] * np.sin(opp_yaw) + self.opp_speed[1] * np.cos(opp_yaw)
+            vs = float(vx_w * np.cos(psi) + vy_w * np.sin(psi))
+            vd = float(-vx_w * np.sin(psi) + vy_w * np.cos(psi))
+            size = float(self.vehicle_params.length)
+            half_w = float(self.vehicle_params.width) / 2.0
+            obs = Obstacle()
+            obs.id = 1
+            obs.s_center = s
+            obs.d_center = d
+            obs.s_start = (s - size / 2.0) % self.oracle_track_len
+            obs.s_end = (s + size / 2.0) % self.oracle_track_len
+            obs.d_left = d + half_w
+            obs.d_right = d - half_w
+            obs.size = size
+            obs.vs = vs
+            obs.vd = vd
+            obs.is_static = False
+            obs.is_visible = True
+            obs.is_actually_a_gap = False
+            msg.obstacles.append(obs)
+
+        self.oracle_pub.publish(msg)
 
     def _update_sim_state(self):
         sim_state = self.env.unwrapped.sim.state
@@ -653,6 +749,9 @@ class GymBridge(Node):
         self.ego_speed[0] = float(ego_speed * np.cos(ego_beta))
         self.ego_speed[1] = float(ego_speed * np.sin(ego_beta))
         self.ego_speed[2] = float(std_state[0, 5])
+        self.ego_collision = bool(sim_state.collisions[0] > 0.5)
+        sources = getattr(self.env.unwrapped.sim, 'collision_sources', None)
+        self.ego_collision_source = str(sources[0]) if sources else ("unknown" if self.ego_collision else "none")
 
         if self.has_opp:
             self.opp_scan = list(scans[1])

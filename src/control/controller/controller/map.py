@@ -246,6 +246,19 @@ class MAP_Controller:
             self.trailing_speed = global_speed
             self.i_gap = 0
             speed_command = global_speed
+            if self.state in ("OVERTAKE", "StateType.OVERTAKE") and (self.opponent is not None):
+                gap = (self.opponent[0] - self.position_in_map_frenet[0]) % self.track_length
+                lat_sep = abs(self.opponent[1] - self.position_in_map_frenet[1])
+                opp_v = max(0.0, float(self.opponent[2]))
+                is_opp_static = bool(self.opponent[3]) or (opp_v < 0.5)
+                if is_opp_static:
+                    if 0.0 < gap <= 0.65 and lat_sep < 0.28:
+                        speed_command = 0.0
+                elif 0.0 < gap < 1.55 and lat_sep < 0.40:
+                    if gap <= 0.90:
+                        speed_command = 0.0
+                    else:
+                        speed_command = min(speed_command, opp_v * (gap - 0.90) / 0.65)
 
         speed_command = self.speed_adjust_lat_err(speed_command, lat_e_norm)
 
@@ -270,7 +283,7 @@ class MAP_Controller:
         opp_speed = float(self.opponent[2])
         if local_curv < 0.08:
             target_gap = max(1.50, self.trailing_gap - 0.50)
-            if self.gap_actual > 1.20 and opp_speed > 0.5:
+            if self.gap_actual > 1.60 and opp_speed > 0.5:
                 # Tactical Slipstream Surge: allow ego to carry +0.8 m/s closing delta
                 surge_speed = min(global_speed, max(opp_speed + 0.80, opp_speed * 1.15))
             else:
@@ -309,7 +322,14 @@ class MAP_Controller:
                 min_crawl = float(np.clip(0.60 + 0.35 * (self.gap_actual - 1.30), 0.60, 1.40))
                 self.trailing_command = float(np.clip(raw_cmd, min_crawl, surge_speed))
         else:
-            self.trailing_command = float(np.clip(raw_cmd, 0, surge_speed))
+            if self.gap_actual <= 1.00:
+                self.trailing_command = 0.0
+            elif self.gap_actual <= 1.75:
+                taper = (self.gap_actual - 1.00) / (1.75 - 1.00)
+                max_safe = min(surge_speed, max(0.0, opp_speed * taper))
+                self.trailing_command = float(np.clip(raw_cmd, 0.0, max_safe))
+            else:
+                self.trailing_command = float(np.clip(raw_cmd, 0, surge_speed))
 
         # If the opponent is lost/not visible and we are beyond target gap, cruise at blind trailing speed
         if (not self.opponent[4] and self.gap_actual > self.gap_should):

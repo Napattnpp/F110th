@@ -87,3 +87,13 @@ foxglove:
     open_foxglove: False
     # Where to open Foxglove. Valid values: 'browser' or 'studio'.
     target: 'browser'
+
+opp_driver:
+  ros__parameters:
+    speed_scale: 0.55
+    traj_type: 'centerline' # centerline, shortest_path, minimum_curvature
+    lookahead_m: 1.2
+    wheelbase_m: 0.3302
+    max_steer_rad: 0.4189
+    odom_topic: '/opp_racecar/odom'
+    drive_topic: '/opp_drive'

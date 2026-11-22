@@ -47,6 +47,36 @@ def generate_launch_description():
         default_value='false',
         description='True/False if you want to run simulation'
     )
+    num_agent_arg = DeclareLaunchArgument(
+        'num_agent',
+        default_value='',
+        description='Override number of simulated agents in sim mode (1 or 2)'
+    )
+    opp_speed_scale_arg = DeclareLaunchArgument(
+        'opp_speed_scale',
+        default_value='',
+        description='Optional override for opp_driver speed_scale (defaults to SIM/sim.yaml)'
+    )
+    opp_traj_type_arg = DeclareLaunchArgument(
+        'opp_traj_type',
+        default_value='',
+        description='Optional override for opp_driver traj_type (defaults to SIM/sim.yaml)'
+    )
+    ego_start_s_arg = DeclareLaunchArgument(
+        'ego_start_s',
+        default_value='',
+        description='Optional Frenet s [m] to spawn ego car for targeted sector testing'
+    )
+    opp_start_s_arg = DeclareLaunchArgument(
+        'opp_start_s',
+        default_value='',
+        description='Optional Frenet s [m] to spawn opponent car for targeted sector testing'
+    )
+    oracle_arg = DeclareLaunchArgument(
+        'oracle',
+        default_value='false',
+        description='Independent oracle mode: publish Gym ground-truth obstacles to /perception/fake_obstacles'
+    )
     localize_arg = DeclareLaunchArgument(
         'localize',
         default_value='true',
@@ -92,7 +122,13 @@ def generate_launch_description():
             IncludeLaunchDescription(
                 f1tenth_gym_source,
                 launch_arguments={
-                    'map_name': LaunchConfiguration('map_name')
+                    'map_name': LaunchConfiguration('map_name'),
+                    'num_agent': LaunchConfiguration('num_agent'),
+                    'opp_speed_scale': LaunchConfiguration('opp_speed_scale'),
+                    'opp_traj_type': LaunchConfiguration('opp_traj_type'),
+                    'ego_start_s': LaunchConfiguration('ego_start_s'),
+                    'opp_start_s': LaunchConfiguration('opp_start_s'),
+                    'oracle': LaunchConfiguration('oracle'),
                 }.items()
             )
         )
@@ -247,6 +283,12 @@ def generate_launch_description():
         localize_arg,
         localize_method_arg,
         trajectory_type_arg,
+        num_agent_arg,
+        opp_speed_scale_arg,
+        opp_traj_type_arg,
+        ego_start_s_arg,
+        opp_start_s_arg,
+        oracle_arg,
         sim_group,
         physical_group,
         global_parameters_node,

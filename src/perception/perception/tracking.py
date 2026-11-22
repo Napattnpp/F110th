@@ -290,29 +290,29 @@ class StaticDynamic(Node):
                          automatically_declare_parameters_from_overrides=True)  # type: ignore
 
         # ------------ Tunable Parameters ------------
-        self.declare_parameter("rate", 40, descriptor=ParameterDescriptor(
+        self._declare_if_missing("rate", 40, descriptor=ParameterDescriptor(
             description="rate at which the node is running"))
-        self.declare_parameter("P_vs", 0.2, descriptor=ParameterDescriptor(
+        self._declare_if_missing("P_vs", 0.2, descriptor=ParameterDescriptor(
             description="proportional gain for the vs"))
-        self.declare_parameter("P_d", 0.02, descriptor=ParameterDescriptor(
+        self._declare_if_missing("P_d", 0.02, descriptor=ParameterDescriptor(
             description="proportional gain for the d"))
-        self.declare_parameter("P_vd", 0.2, descriptor=ParameterDescriptor(
+        self._declare_if_missing("P_vd", 0.2, descriptor=ParameterDescriptor(
             description="proportional gain for the vd"))
-        self.declare_parameter("measurment_var_s", 0.002, descriptor=ParameterDescriptor(
+        self._declare_if_missing("measurment_var_s", 0.002, descriptor=ParameterDescriptor(
             description="the variance of the measurment noise in the s direction"))
-        self.declare_parameter("measurment_var_d", 0.002, descriptor=ParameterDescriptor(
+        self._declare_if_missing("measurment_var_d", 0.002, descriptor=ParameterDescriptor(
             description="the variance of the measurment noise in the d direction"))
-        self.declare_parameter("measurment_var_vs", 0.2, descriptor=ParameterDescriptor(
+        self._declare_if_missing("measurment_var_vs", 0.2, descriptor=ParameterDescriptor(
             description="the variance of the measurment noise in vs"))
-        self.declare_parameter("measurment_var_vd", 0.2, descriptor=ParameterDescriptor(
+        self._declare_if_missing("measurment_var_vd", 0.2, descriptor=ParameterDescriptor(
             description="the variance of the measurment noise in vs"))
-        self.declare_parameter("process_var_vs", 2, descriptor=ParameterDescriptor(
+        self._declare_if_missing("process_var_vs", 2, descriptor=ParameterDescriptor(
             description="the variance of the process velocity noise in the s direction"))
-        self.declare_parameter("process_var_vd", 8, descriptor=ParameterDescriptor(
+        self._declare_if_missing("process_var_vd", 8, descriptor=ParameterDescriptor(
             description="the variance of the process velocity noise in the d direction"))
-        self.declare_parameter("max_dist", 0.5, descriptor=ParameterDescriptor(
+        self._declare_if_missing("max_dist", 0.5, descriptor=ParameterDescriptor(
             description="max distance for association"))
-        self.declare_parameter("var_pub", 1, descriptor=ParameterDescriptor(
+        self._declare_if_missing("var_pub", 1.0, descriptor=ParameterDescriptor(
             description="obstacles with bigger variance are not published"))
 
         # dyn params sub
@@ -377,8 +377,7 @@ class StaticDynamic(Node):
         self.get_logger().info(f"Update rate: {self.update_rate}")
         self.max_dist = self.get_parameter(
             "max_dist").get_parameter_value().double_value
-        self.var_pub = self.get_parameter(
-            "var_pub").get_parameter_value().integer_value
+        self.var_pub = float(self.get_parameter("var_pub").value)
 
         self.from_bag = self.get_parameter(
             "/from_bag").get_parameter_value().bool_value
@@ -491,10 +490,17 @@ class StaticDynamic(Node):
             
         self.get_logger().info('[Tracking]: Tracking initialized')
             
+    def _declare_if_missing(self, name: str, default, descriptor=None):
+        if self.has_parameter(name):
+            return self.get_parameter(name)
+        if descriptor is not None:
+            return self.declare_parameter(name, default, descriptor=descriptor)
+        return self.declare_parameter(name, default)
+
     def delcare_dyn_parameters(self, param_dicts: List[dict]):
         params = []
         for param_dict in param_dicts:
-            param = self.declare_parameter(
+            param = self._declare_if_missing(
                 param_dict['name'], param_dict['default'], param_dict['descriptor'])
             params.append(param)
         return params
@@ -691,20 +697,18 @@ class StaticDynamic(Node):
                     distance_obstacle_car = self.calc_distance_obs_car(
                         tracked_obstacle, car_s_copy)
 
-                    if (tracked_obstacle.staticFlag and self.noMemoryMode):
+                    if tracked_obstacle.staticFlag:
+                        # Always decay unmatched static obstacles so stale/behind-ego ghosts expire cleanly
                         tracked_obstacle.ttl -= 1
-                    # --- if obstacle is near enough check if we can see it ---
-                    elif (distance_obstacle_car < self.dist_deletion and tracked_obstacle.staticFlag):
                         try:
                             resp = self.converter.get_cartesian(
                                 tracked_obstacle.mean[0], tracked_obstacle.mean[1])
-                        except:
-                            continue
-                        vec_car_to_obs = resp - car_position_copy
-                        if (self.check_in_field_of_view(vec_car_to_obs, car_orientation_copy)):
-                            tracked_obstacle.ttl -= 1
-                            tracked_obstacle.isVisible = True
-                        else:
+                            vec_car_to_obs = resp - car_position_copy
+                            tracked_obstacle.isVisible = bool(
+                                distance_obstacle_car < self.dist_deletion
+                                and self.check_in_field_of_view(vec_car_to_obs, car_orientation_copy)
+                            )
+                        except Exception:
                             tracked_obstacle.isVisible = False
                     # update ttl of moving obstacles
                     elif (not tracked_obstacle.staticFlag):
@@ -1097,13 +1101,20 @@ class StaticDynamic(Node):
                 obs_msg.s_center = obs.measurments_s[-1] % self.track_length
                 obs_msg.d_center = obs.measurments_d[-1]
 
-            obs_msg.s_start = obs_msg.s_center-obs_msg.size/2 % self.track_length
-            obs_msg.s_end = obs_msg.s_center+obs_msg.size/2 % self.track_length
-            obs_msg.d_right = obs_msg.d_center-obs_msg.size/2
-            obs_msg.d_left = obs_msg.d_center+obs_msg.size/2
+            obs_msg.s_start = (obs_msg.s_center - obs_msg.size / 2) % self.track_length
+            obs_msg.s_end = (obs_msg.s_center + obs_msg.size / 2) % self.track_length
+            obs_msg.d_right = obs_msg.d_center - obs_msg.size / 2
+            obs_msg.d_left = obs_msg.d_center + obs_msg.size / 2
 
-            if obs.staticFlag is None and self.publish_static:
-                obstacle_array.append(obs_msg)
+            if obs.staticFlag is None and self.publish_static and len(obs.measurments_s) >= 2:
+                near_opp = False
+                if self.opponent_obstacle.isInitialised and self.track_length:
+                    half_track = self.track_length / 2.0
+                    ds_opp = abs((obs_msg.s_center - self.opponent_obstacle.dynamic_kf.x[0] + half_track) % self.track_length - half_track)
+                    if ds_opp < 2.0:
+                        near_opp = True
+                if not near_opp:
+                    obstacle_array.append(obs_msg)
             elif obs.staticFlag and self.publish_static:
                 obstacle_array.append(obs_msg)
             else:
@@ -1121,8 +1132,8 @@ class StaticDynamic(Node):
                 obs_msg.is_visible = True
                 obs_msg.s_center = self.opponent_obstacle.dynamic_kf.x[0] % self.track_length
                 obs_msg.d_center = self.opponent_obstacle.dynamic_kf.x[2]
-                obs_msg.s_start = obs_msg.s_center-obs_msg.size/2 % self.track_length
-                obs_msg.s_end = obs_msg.s_center+obs_msg.size/2 % self.track_length
+                obs_msg.s_start = (obs_msg.s_center - obs_msg.size / 2) % self.track_length
+                obs_msg.s_end = (obs_msg.s_center + obs_msg.size / 2) % self.track_length
                 obs_msg.d_right = obs_msg.d_center-obs_msg.size/2
                 obs_msg.d_left = obs_msg.d_center+obs_msg.size/2
 

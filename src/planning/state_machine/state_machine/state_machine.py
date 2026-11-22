@@ -116,6 +116,7 @@ class StateMachine(Node):
                 self.create_subscription(OTWpntArray, '/planner/avoidance/otwpnts', self.avoidance_cb, 10)
 
             self.obstacles = []
+            self.last_alongside_obs = None  # (s_center, vs, timestamp_sec)
             self.create_subscription(ObstacleArray, "/perception/obstacles", self.obstacles_cb, 10)
         
             # TODO setup things for sectors and overtaking sectors
@@ -268,16 +269,18 @@ class StateMachine(Node):
             self.loc_cov_trace = 0.0
 
         # Lap counting: detect wrap-around when cur_s jumps backwards past the
-        # start/finish line.  A drop of more than half the track length is
-        # treated as a lap completion regardless of absolute position.
+        # start/finish line with >= 2.5s debounce to prevent double-counting on jitter.
         if self._prev_s is not None and self.track_length > 0:
-            drop = self._prev_s - self.cur_s
-            if drop > self.track_length * 0.5:
-                self.lap_count += 1
-                self.get_logger().info(
-                    f"[{self.params.mode}] Lap {self.lap_count} completed (s: {self._prev_s:.2f} "
-                    f"-> {self.cur_s:.2f}, track_length: {self.track_length:.2f})"
-                )
+            if self._prev_s > self.track_length * 0.75 and self.cur_s < self.track_length * 0.25:
+                now_sec = self.get_clock().now().nanoseconds * 1e-9
+                last_lap_t = getattr(self, '_last_lap_time', None)
+                if last_lap_t is None or (now_sec - last_lap_t) >= 2.5:
+                    self._last_lap_time = now_sec
+                    self.lap_count += 1
+                    self.get_logger().info(
+                        f"[{self.params.mode}] Lap {self.lap_count} completed (s: {self._prev_s:.2f} "
+                        f"-> {self.cur_s:.2f}, track_length: {self.track_length:.2f})"
+                    )
         self._prev_s = self.cur_s
 
     def avoidance_cb(self, data: OTWpntArray):
@@ -356,8 +359,8 @@ class StateMachine(Node):
             self.stuck_counter += 2
         elif is_front_blocked and is_slow and not is_cornering:
             self.stuck_counter += 2 if self.sim else 1
-        elif front_dist < 0.22 and not is_cornering:
-            # Physical bumper penetration / hard contact against wall in sim or real
+        elif front_dist < 0.22 and abs(self.cur_vs) < 0.80 and not is_cornering:
+            # Physical bumper penetration / hard contact while slowed or stopped
             self.stuck_counter += 2
         else:
             self.stuck_counter = max(0, self.stuck_counter - 1)
@@ -541,17 +544,28 @@ class StateMachine(Node):
     @property
     def _check_alongside_obstacle(self) -> bool:
         """Returns True if ego is currently physically alongside or overlapping any tracked obstacle.
-        Used to prevent aborting an overtake maneuver while alongside, which would cause the vehicle
-        to brake to a dead stop side-by-side with the obstacle.
+        Holds alongside state briefly if perception drops the car right next to ego's door.
         """
-        if not self.obstacles or self.cur_s is None or self.track_length is None:
+        if self.cur_s is None or self.track_length is None:
             return False
+        now_sec = self.get_clock().now().nanoseconds * 1e-9
         half_track = self.track_length / 2.0
-        for obs in self.obstacles:
+        for obs in (self.obstacles or []):
             rel_s = (obs.s_center - self.cur_s + half_track) % self.track_length - half_track
-            # Physical obstacle influence window (-1.2m behind to +1.2m ahead)
-            if -1.2 <= rel_s <= 1.2:
+            # Physical obstacle influence window (-1.5m behind to +1.5m ahead)
+            if -1.5 <= rel_s <= 1.5:
+                self.last_alongside_obs = (obs.s_center, float(getattr(obs, 'vs', 0.0)), now_sec)
                 return True
+
+        # Dead-reckon last seen alongside obstacle for up to 1.0s if perception drops it beside ego
+        if self.state == StateType.OVERTAKE and self.last_alongside_obs is not None:
+            s0, vs0, t0 = self.last_alongside_obs
+            dt = now_sec - t0
+            if 0.0 <= dt <= 1.0:
+                s_est = (s0 + max(0.0, vs0) * dt) % self.track_length
+                rel_s = (s_est - self.cur_s + half_track) % self.track_length - half_track
+                if -1.5 <= rel_s <= 1.5:
+                    return True
         return False
 
     @property
@@ -688,6 +702,20 @@ class StateMachine(Node):
         if not self._check_ot_sector:
             return False
 
+        # 1b. Safe approach envelope: avoid violent swerves at speed when already bumper-to-bumper behind an obstacle.
+        # Do not block stationary-obstacle evasion at low speed (gap <= 0.80m stalls permanently in TRAILING).
+        if self.obstacles and self.cur_s is not None and self.track_length is not None:
+            cur_d = float(getattr(self, 'cur_d', 0.0) or 0.0)
+            cur_v = float(getattr(self, 'cur_vs', 0.0) or 0.0)
+            for obs in self.obstacles:
+                obs_static = getattr(obs, 'is_static', False) or (getattr(obs, 'vs', 0.0) < 0.5)
+                if obs_static and cur_v < 1.2:
+                    continue
+                gap = (obs.s_center - self.cur_s) % self.track_length
+                lat_sep = abs(cur_d - getattr(obs, 'd_center', 0.0))
+                if 0.0 < gap < 1.25 and lat_sep < 0.35:
+                    return False
+
         cur_idx = self.get_closest_glb_wpnt_idx(self.cur_s if self.cur_s is not None else 0.0)
 
         # 2. Runway enforcement: Must have at least 20 waypoints (~2.0m) remaining in passing sector
@@ -712,7 +740,7 @@ class StateMachine(Node):
         # Static obstacles with a verified collision-free spline bypass raceline curvature lockout
         is_static_spline_ready = (is_any_obs_static or self._is_primary_obstacle_static) and self._check_availability_splini_wpts and self._check_ofree
         if not is_static_spline_ready:
-            if not self._check_dynamic_track_feasibility(cur_idx, runway_wpnts=8, max_curv=0.65):
+            if not self._check_dynamic_track_feasibility(cur_idx, runway_wpnts=25, max_curv=0.65):
                 return False
 
         # 3. Must be within the decisive passing window
@@ -764,8 +792,16 @@ class StateMachine(Node):
         # as long as the avoidance corridor is clear and available.
         ego_speed = self.cur_vs if self.cur_vs is not None else 0.0
         if not is_static and opp_speed >= 0.5:
-            if ego_speed < max(1.2, opp_speed - 0.35):
+            if ego_speed < max(1.2, opp_speed - 0.15):
                 return False
+            if self.glb_wpnts:
+                N_wp = len(self.glb_wpnts)
+                ahead_vs = [
+                    float(self.glb_wpnts[(cur_idx + k) % N_wp].vx_mps)
+                    for k in range(min(20, N_wp))
+                ]
+                if ahead_vs and (sum(ahead_vs) / len(ahead_vs)) < (opp_speed + 0.35):
+                    return False
 
         # 6. Avoidance corridor availability and clearance
         if not self._check_availability_splini_wpts or not self._check_ofree:
@@ -801,21 +837,9 @@ class StateMachine(Node):
                                 )
                                 break
 
-                        # 2. Apex clearance check: verify the planned avoidance path provides safe lateral passing distance
-                        peak_avoid = max(self.last_valid_avoidance_wpnts, key=lambda w: abs(w.d_m))
-                        obs_d_center = obs.d_center
-                        obs_rad = max(0.12, abs(getattr(obs, 'd_left', obs_d_center + 0.15) - getattr(obs, 'd_right', obs_d_center - 0.15)) / 2.0)
-                        effective_margin = min(float(self.params.lateral_width_ot_m), 0.12)
-
-                        # Check peak clearance of the avoidance corridor plateau
-                        peak_clearance = abs(peak_avoid.d_m - obs_d_center) - obs_rad
-                        if peak_clearance < effective_margin:
-                            o_free = False
-                            self.get_logger().info(
-                                f"[HSM] O_FREE False: planned apex clearance ({peak_clearance:.3f} m) < safety margin ({effective_margin:.3f} m)",
-                                throttle_duration_sec=1.0
-                            )
-                            break
+                        # 2. Apex clearance is already verified by spline_planner (obs_clearance >= 0.16m).
+                        # Aborting OVERTAKE -> TRAILING mid-maneuver on transient peak_avoid lag causes
+                        # violent steering snaps back to the raceline. Keep OVERTAKE committed.
             else:
                 o_free = True
             return o_free

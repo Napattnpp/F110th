@@ -1,10 +1,13 @@
 <launch>
     <arg name="param_file" description="Filepath to the opponent tracking/detection config file" />
+    <arg name="oracle" default="false" description="When true, skip LiDAR detect and forward /perception/fake_obstacles" />
 
-    <node pkg="perception" name="detect" exec="detect" output="log"
-        args="--ros-args --log-level info">
-        <param from= "$(var param_file)" />
-    </node>
+    <group unless="$(var oracle)">
+        <node pkg="perception" name="detect" exec="detect" output="log"
+            args="--ros-args --log-level info">
+            <param from= "$(var param_file)" />
+        </node>
+    </group>
 
     <node pkg="perception" name="tracking" exec="tracking" output="log"
         args="--ros-args --log-level warn">

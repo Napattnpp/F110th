@@ -270,9 +270,10 @@ class LapAnalyser(Node):
             # S-wrapping check: from end (> 0.7 * L) to start (< 0.3 * L)
             s_wrapped = (self.last_s > 0.7 * self.track_length) and (current_s < 0.3 * self.track_length)
 
-            # Geometric gate segment crossing check (Cartesian cross-product)
+            # Geometric gate segment crossing check (bounded tightly near s=0 so extended line never triggers mid-track)
             gate_crossed = False
-            if self.gate_p1 is not None and self.gate_p2 is not None and self.current_cartesian_pos is not None:
+            near_start_finish = (current_s < 0.08 * self.track_length) or (current_s > 0.92 * self.track_length)
+            if near_start_finish and self.gate_p1 is not None and self.gate_p2 is not None and self.current_cartesian_pos is not None:
                 p1 = self.gate_p1
                 p2 = self.gate_p2
                 cx, cy = self.current_cartesian_pos
