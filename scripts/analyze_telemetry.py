@@ -1,11 +1,24 @@
 #!/usr/bin/env python3
+import argparse
 import json
-import time
+from pathlib import Path
+import sys
 
-def analyze():
-    path = "/home/jetson/F110th/out/obstacle_telemetry_live.jsonl"
+DEFAULT_LOG_PATH = Path(__file__).resolve().parent.parent / "out" / "obstacle_telemetry_live.jsonl"
+
+
+def analyze(path: Path = DEFAULT_LOG_PATH, track_length: float = 18.82):
+    path = Path(path)
+    if not path.exists():
+        print(f"Telemetry log not found: {path}", file=sys.stderr)
+        sys.exit(1)
+
     with open(path) as f:
-        records = [json.loads(line) for line in f]
+        records = [json.loads(line) for line in f if line.strip()]
+
+    if not records:
+        print(f"Telemetry log is empty: {path}", file=sys.stderr)
+        sys.exit(1)
 
     print(f"Total Telemetry Frames: {len(records)} (spanning {records[-1]['timestamp'] - records[0]['timestamp']:.1f}s)")
     
@@ -32,7 +45,7 @@ def analyze():
             
         if obstacles:
             for o in obstacles:
-                gap = (o['s_center'] - s) % 18.82
+                gap = (o['s_center'] - s) % track_length
                 obs_sightings.append((t_rel, o['id'], gap, s, vs, state, cmd_v, cmd_steer, o['vs'], o['is_static']))
 
     print("\n--- STATE TRANSITIONS TIMELINE ---")
@@ -70,4 +83,8 @@ def analyze():
             print(f"  States Encountered: {', '.join(states_seen)}")
 
 if __name__ == '__main__':
-    analyze()
+    parser = argparse.ArgumentParser(description="Analyze recorded obstacle telemetry JSONL.")
+    parser.add_argument("path", nargs="?", type=Path, default=DEFAULT_LOG_PATH, help="Input JSONL log path")
+    parser.add_argument("--track-length", type=float, default=18.82, help="Track length in meters for gap wrap")
+    args = parser.parse_args()
+    analyze(path=args.path, track_length=args.track_length)

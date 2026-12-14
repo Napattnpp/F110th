@@ -297,6 +297,12 @@ class StateMachineParams:
                 to_value=1.0,
                 step=0.05)]
         )
+        if node.has_parameter("q2_speed_scale"):
+            node.set_descriptor("q2_speed_scale", descriptor=descriptor)
+        else:
+            node.declare_parameter("q2_speed_scale", 0.9, descriptor=descriptor)
+        self.q2_speed_scale: float = node.get_parameter("q2_speed_scale").value
+
         descriptor = ParameterDescriptor(
             description="Speed boost fraction published during OVERTAKE mode (0.1–1.5)\n",
             read_only=False,

@@ -27,6 +27,7 @@ x-common-settings: &common-settings
     - RACECAR_ID=${RACECAR_ID:?RACECAR_ID is required in .env (e.g. car01)}
     - RACECAR_VERSION=${RACECAR_ID:?RACECAR_ID is required in .env (e.g. car01)}
     - USER=${USER:-ros}
+    - PYTHONPATH=/home/${USER:-ros}/F110th/src/f1tenth_gym_ros/f1tenth_gym
   volumes:
     # X11 display & authentication
     - /tmp/.X11-unix:/tmp/.X11-unix

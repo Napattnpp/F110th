@@ -21,7 +21,21 @@
 # SOFTWARE.
 
 import pathlib
+import sys
 import time
+
+# Ensure repo-local f1tenth_gym (with virtual_obstacles & OBB ray-casting) takes precedence over system pip
+for _parent in pathlib.Path(__file__).resolve().parents:
+    _local_gym = _parent / "src" / "f1tenth_gym_ros" / "f1tenth_gym"
+    if (_local_gym / "f1tenth_gym").is_dir():
+        if str(_local_gym) not in sys.path:
+            sys.path.insert(0, str(_local_gym))
+        break
+    _sibling_gym = _parent / "f1tenth_gym"
+    if (_sibling_gym / "f1tenth_gym").is_dir():
+        if str(_sibling_gym) not in sys.path:
+            sys.path.insert(0, str(_sibling_gym))
+        break
 
 import rclpy
 from rclpy.node import Node

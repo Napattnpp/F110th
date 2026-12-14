@@ -104,7 +104,7 @@ class ObstacleSpliner(Node):
         self.spline_bound_mindist = 0.18
         self.fixed_pred_time = 0.15
         self.kd_obs_pred = 1.0
-        self.ot_side_switch_cur_d_thresh = 0.60
+        self.ot_side_switch_cur_d_thresh = 0.25
         self.spline_max_alat = 6.5
         self.spline_abrake_max = 5.0
         self.spline_aaccel_max = 4.0
@@ -719,8 +719,8 @@ class ObstacleSpliner(Node):
             candidate_sides = []
             if side_switch_blocked:
                 if self.last_ot_side != "":
-                    # Prefer committed side, but keep more_space as fallback if committed side is infeasible (avoid ot=0)
-                    candidate_sides = [self.last_ot_side] if self.last_ot_side == more_space else [self.last_ot_side, more_space]
+                    # Committed to last_ot_side: never cut across opponent to opposite side if blocked
+                    candidate_sides = [self.last_ot_side]
                 else:
                     candidate_sides = [more_space]
             else:
@@ -956,7 +956,7 @@ class ObstacleSpliner(Node):
                 curvatures = np.convolve(padded, np.ones(5) / 5.0, mode='valid')
 
             # Physical lateral velocity limit under available tire friction (v_lat = sqrt(a_lat / kappa))
-            eff_alat = min(float(self.spline_max_alat), 5.0)
+            eff_alat = min(float(self.spline_max_alat), 3.8)
             v_lat_limits = np.sqrt(eff_alat / np.maximum(curvatures, 0.05))
 
             # Curvature-gated velocity profiling adhering to tire friction ellipse
@@ -966,10 +966,11 @@ class ObstacleSpliner(Node):
             v_targets = np.zeros(n_pts)
             for i in range(n_pts):
                 gb_wpnt_i = self.get_closest_glb_wpnt_idx(evasion_s[i])
-                v_raceline = gb_wpnts[gb_wpnt_i].vx_mps
+                w_gb = gb_wpnts[gb_wpnt_i]
+                v_raceline = w_gb.vx_mps
                 
                 # Check if raceline is in a genuine track corner (avoidance spline curvature is constrained by v_lat_limits)
-                is_corner = abs(gb_wpnts[gb_wpnt_i].kappa_radpm) >= corner_thresh
+                is_corner = abs(w_gb.kappa_radpm) >= corner_thresh
                 
                 if is_obs_static:
                     # When evading a stationary obstacle: strictly cap speed to preserve tire grip for steering evasion
@@ -989,7 +990,15 @@ class ObstacleSpliner(Node):
                     if hasattr(closest_obs, 'vs') and float(closest_obs.vs) > 0.0:
                         v_min_pass = min(float(closest_obs.vs) + min_pass_delta_v, self.gb_vmax)
                         v_boosted = max(v_boosted, v_min_pass)
-                    v_target = min(v_boosted, v_lat_limits[i], self.gb_vmax, 4.8)
+                    v_target = min(v_boosted, v_lat_limits[i], self.gb_vmax, 3.8)
+
+                # Wall-proximity speed taper: prevent high-speed lateral overshoot when passing near barriers
+                di = float(evasion_d[i])
+                wall_clr = (w_gb.d_left - di) if di >= 0.0 else (abs(w_gb.d_right) - abs(di))
+                if wall_clr < 0.45:
+                    taper_frac = float(np.clip((wall_clr - 0.18) / 0.27, 0.0, 1.0))
+                    v_wall_cap = 2.4 + 1.4 * taper_frac
+                    v_target = min(v_target, v_wall_cap)
 
                 v_targets[i] = min(v_target, v_lat_limits[i])
 

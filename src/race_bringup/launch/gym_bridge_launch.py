@@ -390,12 +390,12 @@ def launch_setup(context, *args, **kwargs):
     if has_opp:
         opp_speed_scale_str = LaunchConfiguration('opp_speed_scale').perform(context).strip()
         opp_traj_type_str = LaunchConfiguration('opp_traj_type').perform(context).strip()
-        opp_overrides = {}
+        opp_cfg = dict(config_dict.get('opp_driver', {}).get('ros__parameters', {}))
         if opp_speed_scale_str:
-            opp_overrides['speed_scale'] = float(opp_speed_scale_str)
+            opp_cfg['speed_scale'] = float(opp_speed_scale_str)
         if opp_traj_type_str:
-            opp_overrides['traj_type'] = opp_traj_type_str
-        opp_params = [config, opp_overrides] if opp_overrides else [config]
+            opp_cfg['traj_type'] = opp_traj_type_str
+        opp_params = [opp_cfg] if opp_cfg else [config]
         ld.add_action(opp_robot_publisher)
         ld.add_action(
             Node(

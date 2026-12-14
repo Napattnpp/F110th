@@ -1,28 +1,35 @@
 #!/usr/bin/env python3
+import argparse
+import json
+import math
+from pathlib import Path
+import time
+
 import rclpy
 from rclpy.node import Node
-import json
-import time
-import math
 from f110_msgs.msg import ObstacleArray
 from std_msgs.msg import String
 from ackermann_msgs.msg import AckermannDriveStamped
 from nav_msgs.msg import Odometry
 from tf_transformations import euler_from_quaternion
 
+DEFAULT_OUTPUT_PATH = Path(__file__).resolve().parent.parent / "out" / "obstacle_telemetry_live.jsonl"
+
+
 class ObstacleTelemetryRecorder(Node):
-    def __init__(self):
+    def __init__(self, output_path: Path = DEFAULT_OUTPUT_PATH, track_length: float = 18.82):
         super().__init__('obstacle_telemetry_recorder')
-        
-        self.output_path = "/home/jetson/F110th/out/obstacle_telemetry_live.jsonl"
+
+        self.output_path = Path(output_path)
+        self.output_path.parent.mkdir(parents=True, exist_ok=True)
         self.log_file = open(self.output_path, "a")
-        
+
         # State caches
         self.cur_state = "UNKNOWN"
         self.cur_frenet = None
         self.cur_cartesian = None
         self.cur_drive = None
-        self.track_length = 18.82 # default for yee1/yee2, updated if known
+        self.track_length = track_length  # default for yee1/yee2, configurable via --track-length
         
         # Subscriptions
         self.sub_state = self.create_subscription(String, '/state', self.state_cb, 10)
@@ -107,8 +114,13 @@ class ObstacleTelemetryRecorder(Node):
                     print(f"[{time.strftime('%H:%M:%S')}] [OBS DETECTED] id={obs['id']} gap={gap:.2f}m | car_s={cur_s:.2f}m vs={cur_vs:.2f}m/s | state={self.cur_state} cmd_spd={d_cmd:.2f}m/s", flush=True)
 
 def main():
-    rclpy.init()
-    node = ObstacleTelemetryRecorder()
+    parser = argparse.ArgumentParser(description="Record 20 Hz obstacle & state telemetry to JSONL.")
+    parser.add_argument("-o", "--output", type=Path, default=DEFAULT_OUTPUT_PATH, help="Output JSONL log path")
+    parser.add_argument("--track-length", type=float, default=18.82, help="Track length in meters for gap wrap")
+    args, ros_args = parser.parse_known_args()
+
+    rclpy.init(args=ros_args)
+    node = ObstacleTelemetryRecorder(output_path=args.output, track_length=args.track_length)
     try:
         rclpy.spin(node)
     except KeyboardInterrupt:

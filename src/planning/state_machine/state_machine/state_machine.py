@@ -291,6 +291,10 @@ class StateMachine(Node):
             self.last_valid_avoidance_wpnts = data.wpnts.copy()
         else:
             self.avoidance_wpnts = data
+            # Explicit empty spline from planner: keep brief 0.15s glitch debounce, then abort stale rejoin
+            max_empty_ttl = max(1, int(0.15 * self.params.rate_hz))
+            if self.splini_ttl_counter > max_empty_ttl:
+                self.splini_ttl_counter = max_empty_ttl
 
     def obstacles_cb(self, data):
         if len(data.obstacles) != 0:
