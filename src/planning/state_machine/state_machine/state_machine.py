@@ -291,12 +291,10 @@ class StateMachine(Node):
             self.last_valid_avoidance_wpnts = data.wpnts.copy()
         else:
             self.avoidance_wpnts = data
-            # While physically alongside an opponent in OVERTAKE, never collapse TTL to 0.15s:
-            # wiping last_valid_avoidance_wpnts forces Overtaking() back to GlobalTracking() (d=0) into the opponent.
+            # While physically alongside an opponent in OVERTAKE (or in initial dwell), do not collapse TTL
+            # to 0.15s, and do NOT refill TTL on repeated empty splines (let existing TTL decay naturally).
             if self.state == StateType.OVERTAKE and (self._check_alongside_obstacle or getattr(self, 'state_dwell_time', 1.0) < 0.45):
-                min_alongside_ttl = max(1, int(1.0 * self.params.rate_hz))
-                if self.splini_ttl_counter < min_alongside_ttl:
-                    self.splini_ttl_counter = min_alongside_ttl
+                pass
             else:
                 # Explicit empty spline from planner: keep brief 0.15s glitch debounce, then abort stale rejoin
                 max_empty_ttl = max(1, int(0.15 * self.params.rate_hz))
@@ -563,9 +561,9 @@ class StateMachine(Node):
         half_track = self.track_length / 2.0
         for obs in (self.obstacles or []):
             rel_s = (obs.s_center - self.cur_s + half_track) % self.track_length - half_track
-            # Physical car overlap window: obs from 0.85m behind ego to 0.65m ahead of ego
-            # (> +0.65m means ego is still behind opp's rear bumper and can safely abort to TRAILING)
-            if -0.85 <= rel_s <= 0.65:
+            # Physical car overlap window: obs from 0.85m behind ego to 0.48m ahead of ego
+            # (> +0.48m means ego's front bumper is still behind opp's rear bumper and can safely abort to TRAILING)
+            if -0.85 <= rel_s <= 0.48:
                 self.last_alongside_obs = (obs.s_center, float(getattr(obs, 'vs', 0.0)), now_sec)
                 return True
 
@@ -576,7 +574,7 @@ class StateMachine(Node):
             if 0.0 <= dt <= 1.0:
                 s_est = (s0 + max(0.0, vs0) * dt) % self.track_length
                 rel_s = (s_est - self.cur_s + half_track) % self.track_length - half_track
-                if -0.85 <= rel_s <= 0.65:
+                if -0.85 <= rel_s <= 0.48:
                     return True
         return False
 
