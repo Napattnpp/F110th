@@ -714,18 +714,17 @@ class ObstacleSpliner(Node):
                 self.last_target_obs_id = target_obs_id
                 self.last_ot_side = ""
 
-            # Determine candidate side order respecting side commitment hysteresis
-            side_switch_blocked = not self._check_ot_side_possible(more_space)
-            candidate_sides = []
-            if side_switch_blocked:
-                if self.last_ot_side != "":
-                    # Committed to last_ot_side: never cut across opponent to opposite side if blocked
-                    candidate_sides = [self.last_ot_side]
-                else:
-                    candidate_sides = [more_space]
-            else:
-                opposite_side = "right" if more_space == "left" else "left"
-                candidate_sides = [more_space, opposite_side]
+            # Determine candidate side order respecting side commitment hysteresis:
+            # filter EVERY candidate (not just more_space) so failing the preferred side never
+            # falls through to the opposite side and cuts across the opponent mid-pass.
+            opposite_side = "right" if more_space == "left" else "left"
+            candidate_sides = [
+                side for side in (more_space, opposite_side)
+                if self._check_ot_side_possible(side)
+            ]
+            if not candidate_sides and self.last_ot_side != "":
+                candidate_sides = [self.last_ot_side]
+            side_switch_blocked = (len(candidate_sides) == 1 and candidate_sides[0] == self.last_ot_side)
 
             # Publish visualization marker for the apex reference point
             mrk = self.xy_to_point(
@@ -802,7 +801,7 @@ class ObstacleSpliner(Node):
                 nominal_span = p_exit_2 - self.pre_apex_0
                 span_scale = target_span / nominal_span
 
-                eff_bound_mindist = max(0.18, float(self.spline_bound_mindist))
+                eff_bound_mindist = max(0.22, float(self.spline_bound_mindist))
                 base_cand_d_apex = cand_d_apex
                 spatially_feasible = False
                 for apex_scale in (1.0, 0.75, 0.58):
