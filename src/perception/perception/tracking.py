@@ -118,8 +118,11 @@ class Opponent_state:
                          Opponent_state.track_length),x[1], x[2], x[3]])
 
     def target_velocity(self) :
-        idx_closest_waypoint =  int((self.dynamic_kf.x[0]*10)%Opponent_state.track_length)
-        return Opponent_state.ratio_to_glob_path*Opponent_state.waypoints[idx_closest_waypoint].vx_mps
+        n_wpnts = len(Opponent_state.waypoints)
+        if n_wpnts == 0:
+            return 0.0
+        idx_closest_waypoint = int(round(self.dynamic_kf.x[0] * 10.0)) % n_wpnts
+        return Opponent_state.ratio_to_glob_path * Opponent_state.waypoints[idx_closest_waypoint].vx_mps
 
     # ---------------------------------------
     #     defining the predict and update 
@@ -647,6 +650,15 @@ class StaticDynamic(Node):
         car_position_copy = np.copy(self.car_position)  # type: ignore
         car_orientation_copy = np.copy(self.car_orientation)  # type: ignore
 
+        # Detect unphysical pose discontinuity (> 1.5m in one 40Hz tick, i.e., > 60 m/s,
+        # e.g. AMCL relocalization jump or sim scenario reset) and clear stale tracker state.
+        if self.last_car_s is not None and self.track_length and self.track_length > 1.0:
+            ds_car = abs(normalize_s(car_s_copy - self.last_car_s, self.track_length))
+            if ds_car > 1.5:
+                self.tracked_obstacles.clear()
+                self.opponent_obstacle.isInitialised = False
+                self.opponent_obstacle.useTargetVel = False
+
         # Update the current lap status
         self.lap_update(car_s_copy)
 
@@ -779,7 +791,9 @@ class StaticDynamic(Node):
         for meas_obstacle in meas_obstacles_copy:
             meas_obstacle_position = (meas_obstacle.s_center,
                                       meas_obstacle.d_center)
-            dist = math.dist(obstacle_position, meas_obstacle_position)
+            ds = normalize_s(obstacle_position[0] - meas_obstacle_position[0], self.track_length)
+            dd = obstacle_position[1] - meas_obstacle_position[1]
+            dist = math.hypot(ds, dd)
 
             if (dist < max_dist):
                 potential_obs.append(meas_obstacle)
@@ -880,10 +894,13 @@ class StaticDynamic(Node):
             tracked_obstacle (ObstacleSD): Input tracked obstacle
         """
 
+        ds_init = normalize_s(
+            tracked_obstacle.measurments_s[-1] - tracked_obstacle.measurments_s[-2],
+            self.track_length,
+        )
         self.opponent_obstacle.dynamic_kf.x = np.array([
             tracked_obstacle.measurments_s[-1],
-            (tracked_obstacle.measurments_s[-1] -
-             tracked_obstacle.measurments_s[-2])*Opponent_state.rate,
+            ds_init * Opponent_state.rate,
             tracked_obstacle.measurments_d[-1],
             (tracked_obstacle.measurments_d[-1] -
              tracked_obstacle.measurments_d[-2])*Opponent_state.rate
@@ -1116,7 +1133,14 @@ class StaticDynamic(Node):
                 if not near_opp:
                     obstacle_array.append(obs_msg)
             elif obs.staticFlag and self.publish_static:
-                obstacle_array.append(obs_msg)
+                near_opp = False
+                if self.opponent_obstacle.isInitialised and self.track_length:
+                    half_track = self.track_length / 2.0
+                    ds_opp = abs((obs_msg.s_center - self.opponent_obstacle.dynamic_kf.x[0] + half_track) % self.track_length - half_track)
+                    if ds_opp < 2.0:
+                        near_opp = True
+                if not near_opp:
+                    obstacle_array.append(obs_msg)
             else:
                 raw_opponent_array.append(obs_msg)
         if self.opponent_obstacle.isInitialised:

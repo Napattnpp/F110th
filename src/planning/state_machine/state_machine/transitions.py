@@ -261,7 +261,7 @@ def SpliniOvertakingTransition(state_machine: StateMachine) -> StateType:
         is_alongside = state_machine._check_alongside_obstacle
 
         # 1. Primary Success Exit: Opponent is passed cleanly behind ego
-        if state_machine._check_opponent_behind and not is_alongside and dwell_time >= 0.30:
+        if state_machine._check_opponent_behind and not is_alongside and dwell_time >= 0.45:
             state_machine.last_valid_avoidance_wpnts = None
             return StateType.GB_TRACK
 

@@ -338,7 +338,7 @@ class Detect(Node):
 
     def laserPointOnTrack(self, s, d, car_s) -> bool:
         dist_ahead = normalize_s(s - car_s, self.track_length)
-        if dist_ahead < 0.40 or dist_ahead > self.max_viewing_distance:
+        if dist_ahead < -0.60 or dist_ahead > self.max_viewing_distance:
             return False
         if abs(d) >= self.biggest_d:
             return False

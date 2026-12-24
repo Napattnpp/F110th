@@ -293,7 +293,7 @@ class StateMachine(Node):
             self.avoidance_wpnts = data
             # While physically alongside an opponent in OVERTAKE, never collapse TTL to 0.15s:
             # wiping last_valid_avoidance_wpnts forces Overtaking() back to GlobalTracking() (d=0) into the opponent.
-            if self.state == StateType.OVERTAKE and self._check_alongside_obstacle:
+            if self.state == StateType.OVERTAKE and (self._check_alongside_obstacle or getattr(self, 'state_dwell_time', 1.0) < 0.45):
                 min_alongside_ttl = max(1, int(1.0 * self.params.rate_hz))
                 if self.splini_ttl_counter < min_alongside_ttl:
                     self.splini_ttl_counter = min_alongside_ttl
