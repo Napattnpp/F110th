@@ -13,10 +13,11 @@ from .action import (
     longitudinal_action_from_type,
     steer_action_from_type,
 )
-from .collision_models import CollisionCheckMode, collision_multiple, get_vertices
+from .collision_models import CollisionCheckMode, collision, collision_multiple, get_vertices
 from .dynamic_models import DynamicModel, VehicleParameters
 from .env_config import EnvConfig
 from .lidar import ScanSimulator2D, check_ttc_jit, ray_cast
+from .lidar.laser_models import xy_2_rc
 from .state import SimulationState
 from .track import Track
 
@@ -143,24 +144,50 @@ class F110Simulator:
         )
         # Scenario actors use [x, y, yaw, length, width] in simulator map coordinates.
         self.virtual_obstacles = np.empty((0, 5), dtype=np.float64)
+        self.virtual_obstacle_ids: list[str] = []
+        self.virtual_obstacle_velocities = np.empty((0, 3), dtype=np.float64)
+        self.collision_sources: list[str] = ["none"] * self.num_agents
 
     # ---------------------------------------------------------------------
     # Public API
     # ---------------------------------------------------------------------
-    def set_virtual_obstacles(self, obstacles: np.ndarray) -> None:
+    def set_virtual_obstacles(
+        self,
+        obstacles: np.ndarray,
+        *,
+        actor_ids: Optional[list[str]] = None,
+        velocities: Optional[np.ndarray] = None,
+    ) -> None:
         """Replace scenario actors used by simulated LiDAR and collision checks.
 
-        Each row is [x, y, yaw, length, width] in map coordinates. The bridge
-        owns actor updates; this simulator owns ray casting and collision response.
+        Each row is [x, y, yaw, length, width] in map coordinates. Optional
+        actor_ids and velocities [vx, vy, vyaw] enable collision attribution and
+        smooth intra-step motion between bridge updates.
         """
         values = np.asarray(obstacles, dtype=np.float64)
         if values.size == 0:
             self.virtual_obstacles = np.empty((0, 5), dtype=np.float64)
+            self.virtual_obstacle_ids = []
+            self.virtual_obstacle_velocities = np.empty((0, 3), dtype=np.float64)
             return
         if values.ndim != 2 or values.shape[1] != 5:
             raise ValueError("virtual obstacles must have shape (N, 5)")
         if not np.all(np.isfinite(values)) or np.any(values[:, 3:5] <= 0.0):
             raise ValueError("virtual obstacle poses must be finite with positive dimensions")
+        n_actors = values.shape[0]
+        if actor_ids is not None:
+            if len(actor_ids) != n_actors:
+                raise ValueError("actor_ids length must match number of virtual obstacles")
+            self.virtual_obstacle_ids = [str(a) for a in actor_ids]
+        else:
+            self.virtual_obstacle_ids = [str(i) for i in range(n_actors)]
+        if velocities is not None:
+            vel_arr = np.asarray(velocities, dtype=np.float64)
+            if vel_arr.shape != (n_actors, 3) or not np.all(np.isfinite(vel_arr)):
+                raise ValueError("velocities must have finite shape (N, 3)")
+            self.virtual_obstacle_velocities = np.ascontiguousarray(vel_arr)
+        else:
+            self.virtual_obstacle_velocities = np.zeros((n_actors, 3), dtype=np.float64)
         self.virtual_obstacles = np.ascontiguousarray(values)
 
     def set_map(self, track: Track, map_scale: float = 1.0) -> None:
@@ -295,6 +322,7 @@ class F110Simulator:
         else:
             self.state.scans.fill(0.0)
             self.state.collisions.fill(0.0)
+            self.collision_sources = ["none"] * self.num_agents
 
         self._update_agent_collisions()
         self.state.sim_time += self.time_step
@@ -533,30 +561,67 @@ class F110Simulator:
             ))
         self._all_vertices = all_vertices
 
+        # Precompute actor vertices once for both ray casting and exact 2D SAT collision.
+        actor_vertices_list = [
+            get_vertices(actor[:3], actor[3], actor[4]) for actor in self.virtual_obstacles
+        ]
+
         for agent_idx, simulator in enumerate(self.scan_sims):
             pose = self.state.poses[agent_idx]
             scan_pose = self._lidar_pose_from_base(pose)
 
-            # Get a noise-free map scan, then add scenario actors before collision checks.
-            scan_clean = simulator.scan(scan_pose, rng=None)
+            # 1. Noise-free map scan + OBB footprint check for wall collision (covers 90° rear LiDAR blind spot).
+            scan_map = simulator.scan(scan_pose, rng=None)
             cache = self.scan_cache[agent_idx]
-            for actor in self.virtual_obstacles:
-                actor_vertices = get_vertices(actor[:3], actor[3], actor[4])
-                scan_clean = ray_cast(scan_pose.astype(np.float64), scan_clean, cache.angles, actor_vertices)
+            ttc_wall = scan_map - cache.side_distances
+            wall_coll_mask = ttc_wall <= self.ttc_threshold
+            ego_verts = all_vertices[agent_idx]
+            fp_front_coll, fp_rear_coll = self._check_footprint_wall_collision(
+                ego_verts, pose, simulator
+            )
+            wall_coll = bool(np.any(wall_coll_mask)) or fp_front_coll or fp_rear_coll
 
-            # Stop on contact with map walls or scenario actors using the same body-clearance check.
-            ttc = scan_clean - cache.side_distances
-            coll_mask = ttc <= self.ttc_threshold
-            if np.any(coll_mask):
+            # 2. Exact 2D OBB (SAT) collision check against scenario actors.
+            actor_hit_idx: Optional[int] = None
+            for a_idx, actor_verts in enumerate(actor_vertices_list):
+                if collision(ego_verts, actor_verts):
+                    actor_hit_idx = a_idx
+                    break
+
+            # 3. Ray-cast scenario actors into clean scan for LiDAR observations.
+            scan_clean = scan_map
+            for actor_verts in actor_vertices_list:
+                scan_clean = ray_cast(scan_pose.astype(np.float64), scan_clean, cache.angles, actor_verts)
+
+            # 4. Collision response & source attribution (wall vs actor).
+            if wall_coll or actor_hit_idx is not None:
                 self.state.collisions[agent_idx] = 1.0
-                vel = float(self.state.state[agent_idx, 3])
-                lidar_dx = self.config.lidar_config.base_link_to_lidar_tf[0]
-                lidar_x_in_body = lidar_dx - self._collision_body_dx
-                x_rel = lidar_x_in_body + scan_clean * cache.cosines
-                front_coll = bool(np.any(coll_mask & (x_rel >= 0.0)))
-                rear_coll = bool(np.any(coll_mask & (x_rel < 0.0)))
+                if wall_coll:
+                    self.collision_sources[agent_idx] = "wall"
+                else:
+                    actor_id = (
+                        self.virtual_obstacle_ids[actor_hit_idx]
+                        if actor_hit_idx < len(self.virtual_obstacle_ids)
+                        else str(actor_hit_idx)
+                    )
+                    self.collision_sources[agent_idx] = f"actor:{actor_id}"
 
-                # If moving away from the collision, preserve velocity so the car can reverse/pull away
+                vel = float(self.state.state[agent_idx, 3])
+                if wall_coll:
+                    lidar_dx = self.config.lidar_config.base_link_to_lidar_tf[0]
+                    lidar_x_in_body = lidar_dx - self._collision_body_dx
+                    x_rel = lidar_x_in_body + scan_map * cache.cosines
+                    front_coll = bool(np.any(wall_coll_mask & (x_rel >= 0.0))) or fp_front_coll
+                    rear_coll = bool(np.any(wall_coll_mask & (x_rel < 0.0))) or fp_rear_coll
+                else:
+                    actor = self.virtual_obstacles[actor_hit_idx]
+                    dx_w = float(actor[0]) - float(pose[0])
+                    dy_w = float(actor[1]) - float(pose[1])
+                    rel_x = dx_w * math.cos(float(pose[2])) + dy_w * math.sin(float(pose[2]))
+                    front_coll = rel_x >= 0.0
+                    rear_coll = rel_x < 0.0
+
+                # Preserve velocity if moving away from the contact so recovery/reverse works.
                 if front_coll and not rear_coll and vel < 0.0:
                     pass
                 elif rear_coll and not front_coll and vel > 0.0:
@@ -570,6 +635,7 @@ class F110Simulator:
                     ).astype(np.float32)
             else:
                 self.state.collisions[agent_idx] = 0.0
+                self.collision_sources[agent_idx] = "none"
 
             # Ray cast against other agents (also noise-free)
             origin = scan_pose.astype(np.float64)
@@ -588,6 +654,51 @@ class F110Simulator:
                 noisy_scan, simulator.min_range, simulator.max_range
             ).astype(np.float32)
 
+    @staticmethod
+    def _check_footprint_wall_collision(
+        ego_verts: np.ndarray,
+        pose: np.ndarray,
+        simulator: ScanSimulator2D,
+    ) -> tuple[bool, bool]:
+        """Check vehicle OBB perimeter against occupancy grid walls and map bounds.
+
+        Returns (front_coll, rear_coll) so reversing into a wall inside the
+        270-degree LiDAR rear blind spot is caught and stopped.
+        """
+        map_img = getattr(simulator, "map_img", None)
+        if map_img is None:
+            return False, False
+
+        px, py, yaw = float(pose[0]), float(pose[1]), float(pose[2])
+        cos_y, sin_y = math.cos(yaw), math.sin(yaw)
+        front_coll = False
+        rear_coll = False
+
+        # 4 corners + 4 edge midpoints cover the full vehicle perimeter.
+        midpoints = 0.5 * (ego_verts + np.roll(ego_verts, -1, axis=0))
+        pts = np.vstack([ego_verts, midpoints])
+
+        for pt_x, pt_y in pts:
+            r, c = xy_2_rc(
+                float(pt_x),
+                float(pt_y),
+                simulator.orig_x,
+                simulator.orig_y,
+                simulator.orig_c,
+                simulator.orig_s,
+                simulator.map_height,
+                simulator.map_width,
+                simulator.map_resolution,
+            )
+            hit = (r < 0 or c < 0) or (map_img[r, c] <= 128.0)
+            if hit:
+                x_rel = (float(pt_x) - px) * cos_y + (float(pt_y) - py) * sin_y
+                if x_rel >= 0.0:
+                    front_coll = True
+                else:
+                    rear_coll = True
+        return front_coll, rear_coll
+
     def _update_agent_collisions(self) -> None:
         """Detect agent-vs-agent collisions using the configured mode."""
         if self.collision_check_mode is CollisionCheckMode.LIDAR_SCAN:
@@ -600,6 +711,7 @@ class F110Simulator:
                 coll_mask = ttc <= self.ttc_threshold
                 if np.any(coll_mask):
                     self.state.collisions[agent_idx] = 1.0
+                    self.collision_sources[agent_idx] = "agent"
                     vel = float(self.state.state[agent_idx, 3])
                     lidar_dx = self.config.lidar_config.base_link_to_lidar_tf[0]
                     lidar_x_in_body = lidar_dx - self._collision_body_dx
@@ -625,3 +737,6 @@ class F110Simulator:
                 self.agent_vertices[agent_idx] = self._all_vertices[agent_idx]
             collisions, _ = collision_multiple(self.agent_vertices)
             self.state.collisions = np.maximum(self.state.collisions, collisions.astype(np.float32))
+            for agent_idx in range(self.num_agents):
+                if collisions[agent_idx] > 0.5 and self.collision_sources[agent_idx] == "none":
+                    self.collision_sources[agent_idx] = "agent"

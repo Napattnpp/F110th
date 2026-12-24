@@ -59,6 +59,11 @@ def generate_launch_description():
         default_value='false',
         description='Simulation mode: true/false'
     )
+    oracle_arg = DeclareLaunchArgument(
+        'oracle',
+        default_value='false',
+        description='When true, skip LiDAR detect and rely on /perception/fake_obstacles'
+    )
 
     resolved_racecar_version = PythonExpression([
         "'SIM' if '", LaunchConfiguration('sim'), "'.lower() in ('true', '1') or '", LaunchConfiguration('racecar_version'), "' == 'SIM' else '", LaunchConfiguration('racecar_version'), "'"
@@ -103,7 +108,8 @@ def generate_launch_description():
             perception_source,
             launch_arguments={
                 'param_file': os.path.join(pkg_bringup, 'config', 'opponent_tracker_params.yaml'),
-                'enable_fake_obstacles': 'false'
+                'enable_fake_obstacles': 'false',
+                'oracle': LaunchConfiguration('oracle')
             }.items()
         )
 
@@ -117,6 +123,7 @@ def generate_launch_description():
         racecar_version_arg,
         lu_table_arg,
         sim_arg,
+        oracle_arg,
         overtake_mode_arg,
         ctrl_algo_arg,
         measure_arg,

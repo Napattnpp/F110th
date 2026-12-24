@@ -101,9 +101,8 @@ class Opponent_state:
         self.dynamic_kf.B = np.identity(4)
 
         filter_length = 5
-        self.filter_length = filter_length
-        self.vs_filt = None
-        self.vd_filt = None
+        self.vs_filt = np.zeros(filter_length)
+        self.vd_filt = np.zeros(filter_length)
 
     # --- defining some utility functions ---
     def residual_h(a,b):
@@ -119,8 +118,11 @@ class Opponent_state:
                          Opponent_state.track_length),x[1], x[2], x[3]])
 
     def target_velocity(self) :
-        idx_closest_waypoint =  int((self.dynamic_kf.x[0]*10)%Opponent_state.track_length)
-        return Opponent_state.ratio_to_glob_path*Opponent_state.waypoints[idx_closest_waypoint].vx_mps
+        n_wpnts = len(Opponent_state.waypoints)
+        if n_wpnts == 0:
+            return 0.0
+        idx_closest_waypoint = int(round(self.dynamic_kf.x[0] * 10.0)) % n_wpnts
+        return Opponent_state.ratio_to_glob_path * Opponent_state.waypoints[idx_closest_waypoint].vx_mps
 
     # ---------------------------------------
     #     defining the predict and update 
@@ -172,14 +174,14 @@ class Opponent_state:
             self.avg_vs += v
         self.avg_vs /= len(self.vs_list)
 
-        if self.vs_filt is None:
-            self.vs_filt = np.full(self.filter_length, float(self.dynamic_kf.x[1]))
-            self.vd_filt = np.full(self.filter_length, float(self.dynamic_kf.x[3]))
-        else:
-            self.vs_filt = np.roll(self.vs_filt, 1)
-            self.vs_filt[0] = float(self.dynamic_kf.x[1])
-            self.vd_filt = np.roll(self.vd_filt, 1)
-            self.vd_filt[0] = float(self.dynamic_kf.x[3])
+        self.vs_filt[0] = self.dynamic_kf.x[1]
+        self.vs_filt[1:] = self.vs_filt[:-1]  
+        self.vd_filt[0] = self.dynamic_kf.x[3]
+        self.vd_filt[1:] = self.vd_filt[:-1]
+
+        if(len(self.vs_list) >=10):
+            self.vs_list.pop(0)
+        self.vs_list.append(self.dynamic_kf.x[1])
 
 # ---------------------------------------------------------------- 
 # create a class to define what are the properties of an obstacle
@@ -291,29 +293,29 @@ class StaticDynamic(Node):
                          automatically_declare_parameters_from_overrides=True)  # type: ignore
 
         # ------------ Tunable Parameters ------------
-        self.declare_parameter("rate", 40, descriptor=ParameterDescriptor(
+        self._declare_if_missing("rate", 40, descriptor=ParameterDescriptor(
             description="rate at which the node is running"))
-        self.declare_parameter("P_vs", 0.2, descriptor=ParameterDescriptor(
+        self._declare_if_missing("P_vs", 0.2, descriptor=ParameterDescriptor(
             description="proportional gain for the vs"))
-        self.declare_parameter("P_d", 0.02, descriptor=ParameterDescriptor(
+        self._declare_if_missing("P_d", 0.02, descriptor=ParameterDescriptor(
             description="proportional gain for the d"))
-        self.declare_parameter("P_vd", 0.2, descriptor=ParameterDescriptor(
+        self._declare_if_missing("P_vd", 0.2, descriptor=ParameterDescriptor(
             description="proportional gain for the vd"))
-        self.declare_parameter("measurment_var_s", 0.002, descriptor=ParameterDescriptor(
+        self._declare_if_missing("measurment_var_s", 0.002, descriptor=ParameterDescriptor(
             description="the variance of the measurment noise in the s direction"))
-        self.declare_parameter("measurment_var_d", 0.002, descriptor=ParameterDescriptor(
+        self._declare_if_missing("measurment_var_d", 0.002, descriptor=ParameterDescriptor(
             description="the variance of the measurment noise in the d direction"))
-        self.declare_parameter("measurment_var_vs", 0.2, descriptor=ParameterDescriptor(
+        self._declare_if_missing("measurment_var_vs", 0.2, descriptor=ParameterDescriptor(
             description="the variance of the measurment noise in vs"))
-        self.declare_parameter("measurment_var_vd", 0.2, descriptor=ParameterDescriptor(
+        self._declare_if_missing("measurment_var_vd", 0.2, descriptor=ParameterDescriptor(
             description="the variance of the measurment noise in vs"))
-        self.declare_parameter("process_var_vs", 2, descriptor=ParameterDescriptor(
+        self._declare_if_missing("process_var_vs", 2, descriptor=ParameterDescriptor(
             description="the variance of the process velocity noise in the s direction"))
-        self.declare_parameter("process_var_vd", 8, descriptor=ParameterDescriptor(
+        self._declare_if_missing("process_var_vd", 8, descriptor=ParameterDescriptor(
             description="the variance of the process velocity noise in the d direction"))
-        self.declare_parameter("max_dist", 0.5, descriptor=ParameterDescriptor(
+        self._declare_if_missing("max_dist", 0.5, descriptor=ParameterDescriptor(
             description="max distance for association"))
-        self.declare_parameter("var_pub", 1, descriptor=ParameterDescriptor(
+        self._declare_if_missing("var_pub", 1.0, descriptor=ParameterDescriptor(
             description="obstacles with bigger variance are not published"))
 
         # dyn params sub
@@ -378,8 +380,7 @@ class StaticDynamic(Node):
         self.get_logger().info(f"Update rate: {self.update_rate}")
         self.max_dist = self.get_parameter(
             "max_dist").get_parameter_value().double_value
-        self.var_pub = self.get_parameter(
-            "var_pub").get_parameter_value().integer_value
+        self.var_pub = float(self.get_parameter("var_pub").value)
 
         self.from_bag = self.get_parameter(
             "/from_bag").get_parameter_value().bool_value
@@ -476,7 +477,6 @@ class StaticDynamic(Node):
         
         # Fake obstacles subscriber
         self.fake_obstacles = []
-        self.fake_obstacles_stamp = 0.0
         self.fake_obs_sub = self.create_subscription(
             ObstacleArray, '/perception/fake_obstacles', self.fake_obs_callback, 10)
 
@@ -493,10 +493,17 @@ class StaticDynamic(Node):
             
         self.get_logger().info('[Tracking]: Tracking initialized')
             
+    def _declare_if_missing(self, name: str, default, descriptor=None):
+        if self.has_parameter(name):
+            return self.get_parameter(name)
+        if descriptor is not None:
+            return self.declare_parameter(name, default, descriptor=descriptor)
+        return self.declare_parameter(name, default)
+
     def delcare_dyn_parameters(self, param_dicts: List[dict]):
         params = []
         for param_dict in param_dicts:
-            param = self.declare_parameter(
+            param = self._declare_if_missing(
                 param_dict['name'], param_dict['default'], param_dict['descriptor'])
             params.append(param)
         return params
@@ -643,6 +650,15 @@ class StaticDynamic(Node):
         car_position_copy = np.copy(self.car_position)  # type: ignore
         car_orientation_copy = np.copy(self.car_orientation)  # type: ignore
 
+        # Detect unphysical pose discontinuity (> 1.5m in one 40Hz tick, i.e., > 60 m/s,
+        # e.g. AMCL relocalization jump or sim scenario reset) and clear stale tracker state.
+        if self.last_car_s is not None and self.track_length and self.track_length > 1.0:
+            ds_car = abs(normalize_s(car_s_copy - self.last_car_s, self.track_length))
+            if ds_car > 1.5:
+                self.tracked_obstacles.clear()
+                self.opponent_obstacle.isInitialised = False
+                self.opponent_obstacle.useTargetVel = False
+
         # Update the current lap status
         self.lap_update(car_s_copy)
 
@@ -693,20 +709,18 @@ class StaticDynamic(Node):
                     distance_obstacle_car = self.calc_distance_obs_car(
                         tracked_obstacle, car_s_copy)
 
-                    if (tracked_obstacle.staticFlag and self.noMemoryMode):
+                    if tracked_obstacle.staticFlag:
+                        # Always decay unmatched static obstacles so stale/behind-ego ghosts expire cleanly
                         tracked_obstacle.ttl -= 1
-                    # --- if obstacle is near enough check if we can see it ---
-                    elif (distance_obstacle_car < self.dist_deletion and tracked_obstacle.staticFlag):
                         try:
                             resp = self.converter.get_cartesian(
                                 tracked_obstacle.mean[0], tracked_obstacle.mean[1])
-                        except:
-                            continue
-                        vec_car_to_obs = resp - car_position_copy
-                        if (self.check_in_field_of_view(vec_car_to_obs, car_orientation_copy)):
-                            tracked_obstacle.ttl -= 1
-                            tracked_obstacle.isVisible = True
-                        else:
+                            vec_car_to_obs = resp - car_position_copy
+                            tracked_obstacle.isVisible = bool(
+                                distance_obstacle_car < self.dist_deletion
+                                and self.check_in_field_of_view(vec_car_to_obs, car_orientation_copy)
+                            )
+                        except Exception:
                             tracked_obstacle.isVisible = False
                     # update ttl of moving obstacles
                     elif (not tracked_obstacle.staticFlag):
@@ -777,7 +791,9 @@ class StaticDynamic(Node):
         for meas_obstacle in meas_obstacles_copy:
             meas_obstacle_position = (meas_obstacle.s_center,
                                       meas_obstacle.d_center)
-            dist = math.dist(obstacle_position, meas_obstacle_position)
+            ds = normalize_s(obstacle_position[0] - meas_obstacle_position[0], self.track_length)
+            dd = obstacle_position[1] - meas_obstacle_position[1]
+            dist = math.hypot(ds, dd)
 
             if (dist < max_dist):
                 potential_obs.append(meas_obstacle)
@@ -878,10 +894,13 @@ class StaticDynamic(Node):
             tracked_obstacle (ObstacleSD): Input tracked obstacle
         """
 
+        ds_init = normalize_s(
+            tracked_obstacle.measurments_s[-1] - tracked_obstacle.measurments_s[-2],
+            self.track_length,
+        )
         self.opponent_obstacle.dynamic_kf.x = np.array([
             tracked_obstacle.measurments_s[-1],
-            (tracked_obstacle.measurments_s[-1] -
-             tracked_obstacle.measurments_s[-2])*Opponent_state.rate,
+            ds_init * Opponent_state.rate,
             tracked_obstacle.measurments_d[-1],
             (tracked_obstacle.measurments_d[-1] -
              tracked_obstacle.measurments_d[-2])*Opponent_state.rate
@@ -1099,15 +1118,29 @@ class StaticDynamic(Node):
                 obs_msg.s_center = obs.measurments_s[-1] % self.track_length
                 obs_msg.d_center = obs.measurments_d[-1]
 
-            obs_msg.s_start = (obs_msg.s_center - obs_msg.size / 2.0) % self.track_length
-            obs_msg.s_end = (obs_msg.s_center + obs_msg.size / 2.0) % self.track_length
-            obs_msg.d_right = obs_msg.d_center - obs_msg.size / 2.0
-            obs_msg.d_left = obs_msg.d_center + obs_msg.size / 2.0
+            obs_msg.s_start = (obs_msg.s_center - obs_msg.size / 2) % self.track_length
+            obs_msg.s_end = (obs_msg.s_center + obs_msg.size / 2) % self.track_length
+            obs_msg.d_right = obs_msg.d_center - obs_msg.size / 2
+            obs_msg.d_left = obs_msg.d_center + obs_msg.size / 2
 
-            if obs.staticFlag is None and self.publish_static:
-                obstacle_array.append(obs_msg)
+            if obs.staticFlag is None and self.publish_static and len(obs.measurments_s) >= 2:
+                near_opp = False
+                if self.opponent_obstacle.isInitialised and self.track_length:
+                    half_track = self.track_length / 2.0
+                    ds_opp = abs((obs_msg.s_center - self.opponent_obstacle.dynamic_kf.x[0] + half_track) % self.track_length - half_track)
+                    if ds_opp < 2.0:
+                        near_opp = True
+                if not near_opp:
+                    obstacle_array.append(obs_msg)
             elif obs.staticFlag and self.publish_static:
-                obstacle_array.append(obs_msg)
+                near_opp = False
+                if self.opponent_obstacle.isInitialised and self.track_length:
+                    half_track = self.track_length / 2.0
+                    ds_opp = abs((obs_msg.s_center - self.opponent_obstacle.dynamic_kf.x[0] + half_track) % self.track_length - half_track)
+                    if ds_opp < 2.0:
+                        near_opp = True
+                if not near_opp:
+                    obstacle_array.append(obs_msg)
             else:
                 raw_opponent_array.append(obs_msg)
         if self.opponent_obstacle.isInitialised:
@@ -1116,27 +1149,23 @@ class StaticDynamic(Node):
 
                 obs_msg.id = self.opponent_obstacle.id
                 obs_msg.size = self.opponent_obstacle.size
-                obs_msg.vs = float(np.mean(self.opponent_obstacle.vs_filt)) if self.opponent_obstacle.vs_filt is not None else 0.0
-                obs_msg.vd = float(np.mean(self.opponent_obstacle.vd_filt)) if self.opponent_obstacle.vd_filt is not None else 0.0
+                obs_msg.vs = np.mean(self.opponent_obstacle.vs_filt)
+                obs_msg.vd = np.mean(self.opponent_obstacle.vd_filt)
                 obs_msg.is_static = False
                 obs_msg.is_actually_a_gap = False
                 obs_msg.is_visible = True
                 obs_msg.s_center = self.opponent_obstacle.dynamic_kf.x[0] % self.track_length
                 obs_msg.d_center = self.opponent_obstacle.dynamic_kf.x[2]
-                obs_msg.s_start = (obs_msg.s_center - obs_msg.size / 2.0) % self.track_length
-                obs_msg.s_end = (obs_msg.s_center + obs_msg.size / 2.0) % self.track_length
-                obs_msg.d_right = obs_msg.d_center - obs_msg.size / 2.0
-                obs_msg.d_left = obs_msg.d_center + obs_msg.size / 2.0
+                obs_msg.s_start = (obs_msg.s_center - obs_msg.size / 2) % self.track_length
+                obs_msg.s_end = (obs_msg.s_center + obs_msg.size / 2) % self.track_length
+                obs_msg.d_right = obs_msg.d_center-obs_msg.size/2
+                obs_msg.d_left = obs_msg.d_center+obs_msg.size/2
 
                 obstacle_array.append(obs_msg)
                 
-        # Append fake obstacles only if freshly updated within 0.5s (prevents zombie ghost obstacles)
-        now_mono = time.monotonic()
-        if hasattr(self, 'fake_obstacles') and hasattr(self, 'fake_obstacles_stamp'):
-            if (now_mono - self.fake_obstacles_stamp) <= 0.5:
-                obstacle_array.extend(self.fake_obstacles)
-            else:
-                self.fake_obstacles = []
+        # Append fake obstacles
+        if hasattr(self, 'fake_obstacles'):
+            obstacle_array.extend(self.fake_obstacles)
             
         obstaclearray_temp.obstacles = obstacle_array
         self.estimated_obstacles_pub.publish(obstaclearray_temp)
@@ -1144,9 +1173,8 @@ class StaticDynamic(Node):
         self.raw_opponent_pub.publish(obstaclearray_temp)
 
     def fake_obs_callback(self, msg: ObstacleArray):
-        """Callback to store fake obstacles with a freshness timestamp."""
-        self.fake_obstacles = list(msg.obstacles)
-        self.fake_obstacles_stamp = time.monotonic()
+        """Callback to store fake obstacles from state machine."""
+        self.fake_obstacles = msg.obstacles
 
 
 def main():

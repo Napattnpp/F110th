@@ -240,16 +240,25 @@ class MAP_Controller:
         idx_la_position = self.nearest_waypoint(la_position, self.waypoint_array_in_map[:, :2])
         global_speed = self.waypoint_array_in_map[idx_la_position, 2]
         local_curv = abs(self.waypoint_array_in_map[idx_la_position, 5]) if self.waypoint_array_in_map.shape[1] > 5 else 0.0
-        if self.state in ("TRAILING", "StateType.TRAILING"):
-            if self.opponent is not None:
-                speed_command = self.trailing_controller(global_speed, local_curv)
-            else:
-                blind_speed = getattr(self, 'blind_trailing_speed', 2.0)
-                speed_command = min(global_speed, blind_speed)
+        if (self.state in ("TRAILING", "StateType.TRAILING") and (self.opponent is not None)): #Trailing controller
+            speed_command = self.trailing_controller(global_speed, local_curv)
         else:
             self.trailing_speed = global_speed
             self.i_gap = 0
             speed_command = global_speed
+            if self.state in ("OVERTAKE", "StateType.OVERTAKE") and (self.opponent is not None):
+                gap = (self.opponent[0] - self.position_in_map_frenet[0]) % self.track_length
+                lat_sep = abs(self.opponent[1] - self.position_in_map_frenet[1])
+                opp_v = max(0.0, float(self.opponent[2]))
+                is_opp_static = bool(self.opponent[3]) or (opp_v < 0.5)
+                if is_opp_static:
+                    if 0.0 < gap <= 0.65 and lat_sep < 0.28:
+                        speed_command = 0.0
+                elif 0.0 < gap < 1.15 and lat_sep < 0.28:
+                    if gap <= 0.70:
+                        speed_command = 0.0
+                    else:
+                        speed_command = min(speed_command, opp_v * (gap - 0.70) / 0.45)
 
         speed_command = self.speed_adjust_lat_err(speed_command, lat_e_norm)
 
@@ -265,30 +274,24 @@ class MAP_Controller:
         Returns:
             trailing_command: reference velocity for trailing
         """
-        half_track = (self.track_length / 2.0) if self.track_length else 500.0
-        self.gap = (self.opponent[0] - self.position_in_map_frenet[0] + half_track) % self.track_length - half_track # gap to opponent
+        self.gap = (self.opponent[0] - self.position_in_map_frenet[0]) % self.track_length # gap to opponent
         self.gap_actual = self.gap
         
         # Adaptive slipstream gap and tactical momentum surge (Pillar 3, UNICORN SRC-125):
         # On straightaways (curvature < 0.08 rad/m), close down to 1.50m and surge closing speed
         # to arrive in the passing window with strong forward momentum (Delta v >= +0.8 m/s).
         opp_speed = float(self.opponent[2])
-        if opp_speed > 0.5:
-            if local_curv < 0.08:
-                target_gap = max(1.50, self.trailing_gap - 0.50)
-                if self.gap_actual > 2.50:
-                    # Tactical Slipstream Surge: allow ego to carry closing delta only when far back
-                    surge_speed = min(global_speed, max(opp_speed + 0.80, opp_speed * 1.15))
-                else:
-                    surge_speed = min(global_speed, opp_speed + 0.20)
+        if local_curv < 0.08:
+            target_gap = max(1.50, self.trailing_gap - 0.50)
+            if self.gap_actual > 1.60 and opp_speed > 0.5:
+                # Tactical Slipstream Surge: allow ego to carry +0.8 m/s closing delta
+                surge_speed = min(global_speed, max(opp_speed + 0.80, opp_speed * 1.15))
             else:
-                # In corners and chicanes, maintain conservative 2.0m buffer with zero surge
-                target_gap = self.trailing_gap
-                surge_speed = min(global_speed, opp_speed)
+                surge_speed = global_speed
         else:
-            # Stationary obstacle: safe approach crawl speed (never full raceline speed 8.5m/s!)
+            # In corners and chicanes, maintain conservative 2.0m buffer with zero surge
             target_gap = self.trailing_gap
-            surge_speed = min(global_speed, 2.0)
+            surge_speed = global_speed
 
         self.gap_should = target_gap
         self.gap_error = self.gap_should - self.gap_actual
@@ -303,36 +306,30 @@ class MAP_Controller:
 
         # Static Obstacle Continuous Momentum & Stand-off Safety:
         # Stationary obstacles require approach momentum to smoothly initiate and execute evasion corridors.
-        # However, if ego closes within unsafe standoff buffer (gap <= 1.40m), ego must halt to avoid collision.
+        # However, if ego closes within unsafe standoff buffer (gap <= 0.80m), ego must halt to avoid collision.
         is_opp_static = bool(self.opponent[3]) or (opp_speed < 0.5)
         if is_opp_static:
-            if self.gap_actual <= 1.40 or (self.gap_actual - 1.40) < 1e-4:
+            if self.gap_actual <= 0.80:
                 # Stand-off emergency halt: Never ram a stationary obstacle
                 self.trailing_command = 0.0
-            elif self.gap_actual <= 2.20:
-                # Controlled taper down to stop buffer (smooth deceleration: 0.0 at 1.40m -> 0.50 m/s at 2.20m)
-                taper = (self.gap_actual - 1.40) / (2.20 - 1.40)
-                min_crawl = float(0.50 * taper)
+            elif self.gap_actual <= 1.30:
+                # Controlled taper down to stop buffer (smooth deceleration: 0.0 at 0.80m -> 0.60 m/s at 1.30m)
+                taper = (self.gap_actual - 0.80) / (1.30 - 0.80)
+                min_crawl = float(0.60 * taper)
                 self.trailing_command = float(np.clip(raw_cmd, min_crawl, surge_speed))
             else:
                 # Adequate clearance: maintain forward approach momentum (0.60 - 1.40 m/s)
-                min_crawl = float(np.clip(0.60 + 0.35 * (self.gap_actual - 2.20), 0.60, 1.40))
+                min_crawl = float(np.clip(0.60 + 0.35 * (self.gap_actual - 1.30), 0.60, 1.40))
                 self.trailing_command = float(np.clip(raw_cmd, min_crawl, surge_speed))
         else:
-            # Dynamic Opponent Kinematic Braking Envelope:
-            # Physical collision occurs at gap ~0.87m (wheelbase 0.33m + front overhang 0.25m + opp rear 0.29m).
-            # Enforce 1.20m safe buffer (>= 0.33m physical bumper clearance) so ego never rear-ends opponent.
-            # Kinematic braking cap: guarantees vehicle never rear-ends opponent regardless of approach speed:
-            # v_safe = sqrt(v_opp^2 + 2 * a_brake * max(0, gap - d_safe))
-            if opp_speed > 0.0:
-                d_safe = 1.20
-                a_brake = 3.5
-                if self.gap_actual <= d_safe:
-                    speed_cap = 0.0
-                else:
-                    speed_cap = float(np.sqrt(opp_speed**2 + 2.0 * a_brake * (self.gap_actual - d_safe)))
-                raw_cmd = min(raw_cmd, speed_cap)
-            self.trailing_command = float(np.clip(raw_cmd, 0.0, surge_speed))
+            if self.gap_actual <= 1.00:
+                self.trailing_command = 0.0
+            elif self.gap_actual <= 1.75:
+                taper = (self.gap_actual - 1.00) / (1.75 - 1.00)
+                max_safe = min(surge_speed, max(0.0, opp_speed * taper))
+                self.trailing_command = float(np.clip(raw_cmd, 0.0, max_safe))
+            else:
+                self.trailing_command = float(np.clip(raw_cmd, 0, surge_speed))
 
         # If the opponent is lost/not visible and we are beyond target gap, cruise at blind trailing speed
         if (not self.opponent[4] and self.gap_actual > self.gap_should):
@@ -382,11 +379,6 @@ class MAP_Controller:
         """
         if self.state in ("OVERTAKE", "StateType.OVERTAKE") and self.waypoint_array_in_map is not None and len(self.waypoint_array_in_map) > 0:
             # Measure tracking error relative to the active avoidance path
-            # Recompute this index first: on the first OVERTAKE control tick it
-            # is still None, and NumPy treats arr[None, :2] as a new dimension.
-            self.idx_nearest_waypoint = self.nearest_waypoint(
-                self.position_in_map[0, :2], self.waypoint_array_in_map[:, :2]
-            )
             closest_pt = self.waypoint_array_in_map[self.idx_nearest_waypoint, :2]
             lateral_error = float(np.linalg.norm(self.position_in_map[0, :2] - closest_pt))
         else:
@@ -496,4 +488,4 @@ class MAP_Controller:
         if final_dist > 1e-6:
             rem_dist = distance - accumulated_dist
             return p_last + (rem_dist / final_dist) * final_dir
-        return np.array(p_last)
+        return np.array(p_last) 

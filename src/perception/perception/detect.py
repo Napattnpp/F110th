@@ -123,13 +123,13 @@ class Detect(Node):
         self.obstacles_marker_pub = self.create_publisher(
             MarkerArray, '/perception/obstacles_markers_new', 5)
 
-        self.declare_parameter("rate", 40, descriptor=ParameterDescriptor(
+        self._declare_if_missing("rate", 40, descriptor=ParameterDescriptor(
             description="rate at which the node is running"))
-        self.declare_parameter("lambda", 10, descriptor=ParameterDescriptor(
+        self._declare_if_missing("lambda", 10, descriptor=ParameterDescriptor(
             description="minimum reliables detection angle in degrees"))
-        self.declare_parameter("sigma", 0.03, descriptor=ParameterDescriptor(
+        self._declare_if_missing("sigma", 0.03, descriptor=ParameterDescriptor(
             description="standard deviation of the noise of the lidar ranges in m"))
-        self.declare_parameter("min_2_points_dist", 0.01, descriptor=ParameterDescriptor(
+        self._declare_if_missing("min_2_points_dist", 0.01, descriptor=ParameterDescriptor(
             description="minimum distance between two points"))
 
         # --- Tunable params ---
@@ -149,9 +149,9 @@ class Detect(Node):
         self.boundaries_inflation = 0.22
 
         # Chassis Oriented Bounding Box (OBB) self-filter (laser frame in meters)
-        self.declare_parameter("chassis_x_min", -0.25)
-        self.declare_parameter("chassis_x_max", 0.42)
-        self.declare_parameter("chassis_y_width", 0.36)
+        self._declare_if_missing("chassis_x_min", -0.25)
+        self._declare_if_missing("chassis_x_max", 0.08)
+        self._declare_if_missing("chassis_y_width", 0.36)
         self.chassis_x_min = self.get_parameter("chassis_x_min").get_parameter_value().double_value
         self.chassis_x_max = self.get_parameter("chassis_x_max").get_parameter_value().double_value
         self.chassis_y_width = self.get_parameter("chassis_y_width").get_parameter_value().double_value
@@ -183,6 +183,7 @@ class Detect(Node):
         self.biggest_d = None
         self.smallest_d = None
         self.s_array = None
+        self.detection_boundaries_marker = None
         self.d_right_array = None
         self.d_left_array = None
         self.track_length = None
@@ -204,10 +205,17 @@ class Detect(Node):
         main_timer_cb_group = MutuallyExclusiveCallbackGroup()
         self.main_timer = self.create_timer(1/self.rate, self.loop, callback_group=main_timer_cb_group)
         
+    def _declare_if_missing(self, name: str, default, descriptor=None):
+        if self.has_parameter(name):
+            return self.get_parameter(name)
+        if descriptor is not None:
+            return self.declare_parameter(name, default, descriptor=descriptor)
+        return self.declare_parameter(name, default)
+
     def delcare_dyn_parameters(self, param_dicts: List[dict]):
         params = []
         for param_dict in param_dicts:
-            param = self.declare_parameter(
+            param = self._declare_if_missing(
                 param_dict['name'], param_dict['default'], param_dict['descriptor'])
             params.append(param)
         return params
@@ -282,12 +290,12 @@ class Detect(Node):
             self.detection_boundaries_marker.points = points
 
         # Republish markers
-        self.boundaries_pub.publish(self.detection_boundaries_marker)
+        if self.detection_boundaries_marker is not None:
+            self.boundaries_pub.publish(self.detection_boundaries_marker)
         self.path_needs_update = False
 
     def carStateCb(self, data: Odometry):
         self.car_s = data.pose.pose.position.x
-        self.car_d = data.pose.pose.position.y
     
     def dyn_param_cb(self, params: List[Parameter]):
         """
@@ -330,14 +338,8 @@ class Detect(Node):
 
     def laserPointOnTrack(self, s, d, car_s) -> bool:
         dist_ahead = normalize_s(s - car_s, self.track_length)
-        if dist_ahead < -1.50 or dist_ahead > self.max_viewing_distance:
+        if dist_ahead < -0.60 or dist_ahead > self.max_viewing_distance:
             return False
-
-        # Reject candidate points falling within ego vehicle's physical chassis footprint
-        car_d = getattr(self, 'car_d', 0.0)
-        if abs(dist_ahead) <= 0.35 and abs(d - car_d) <= 0.20:
-            return False
-
         if abs(d) >= self.biggest_d:
             return False
         if abs(d) <= self.smallest_d:
@@ -502,7 +504,7 @@ class Detect(Node):
 
         return objects_pointcloud_list
 
-    def obsPointClouds2obsArray(self, objects_pointcloud_list):
+    def obsPointClouds2obsArray(self, objects_pointcloud_list, sensor_xy=None):
         current_obstacle_array = []
         min_dist = self.min_2_points_dist
         for obstacle in objects_pointcloud_list:
@@ -586,10 +588,20 @@ class Detect(Node):
                                         np.sin(theta_opt)*max_dist1+np.cos(theta_opt)*min_dist2])
             # vector that goes from corner1 to corner2
             colVec = np.array([corner2[0]-corner1[0], corner2[1]-corner1[1]])
-            # orthogonal vector to the one that goes from corner1 to corner2
-            orthVec = np.array([-colVec[1], colVec[0]])
-            # center position
-            center = corner1 + 0.5*colVec + 0.5*orthVec
+            # Project cluster centroid away from the LiDAR origin by half-width (~0.16m)
+            # instead of square orthVec (which inflates to 0.29m on car sides and can flip toward ego).
+            if sensor_xy is not None:
+                pts_mean = np.mean(obstacle, axis=0)
+                ray = pts_mean - sensor_xy
+                ray_norm = np.linalg.norm(ray)
+                if ray_norm > 1e-4:
+                    center = pts_mean + 0.16 * (ray / ray_norm)
+                else:
+                    orthVec = np.array([-colVec[1], colVec[0]])
+                    center = corner1 + 0.5*colVec + 0.5*orthVec
+            else:
+                orthVec = np.array([-colVec[1], colVec[0]])
+                center = corner1 + 0.5*colVec + 0.5*orthVec
 
             current_obstacle_array.append(
                 Obstacle(center[0], center[1], np.linalg.norm(colVec), theta_opt))
@@ -698,7 +710,13 @@ class Detect(Node):
             transform = None
 
         objects_pointcloud_list = self.scans2ObsPointCloud(scans=scans, car_s=car_s, t=transform)
-        current_obstacles = self.obsPointClouds2obsArray(objects_pointcloud_list)
+        sensor_xy = None
+        if transform is not None:
+            sensor_xy = np.array([
+                transform.transform.translation.x,
+                transform.transform.translation.y
+            ])
+        current_obstacles = self.obsPointClouds2obsArray(objects_pointcloud_list, sensor_xy=sensor_xy)
         self.checkObstacles(current_obstacles)
 
         if self.measuring:

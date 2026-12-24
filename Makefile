@@ -8,7 +8,7 @@ ORIGINAL_XAUTHORITY := $(XAUTHORITY)
 -include .env
 export
 
-.PHONY: help setup bootstrap configure build up attach stop clean push prune tuner optimize start_line benchmark monitor profile init_map finish_map clean_map clean_web map_status map_pipeline hardware_check network_check latency_check record evaluate pf_benchmark diagnose
+.PHONY: help setup bootstrap configure build up attach stop clean push prune tuner optimize start_line benchmark monitor profile init_map finish_map clean_map clean_web map_status map_pipeline hardware_check network_check latency_check record evaluate pf_benchmark diagnose verify_h2h fuzz_h2h eval_h2h
 
 ifneq ($(wildcard /.dockerenv),)
     PYTHON := python3
@@ -200,11 +200,11 @@ finish_map: ## Save SLAM map and organize into 4-subfolder assets: make finish_m
 	fi
 
 ##@ 🏎️ Race Operations & Telemetry
-pitlane: ## Launch interactive 4-pane trackside tmux pitlane dashboard: make pitlane [MAP=ifac_roboracer] [SIM=false|true] [TRAJ=iqp|sp|centerline]
+pitlane: ## Launch interactive 4-pane trackside tmux pitlane dashboard: make pitlane [MAP=ifac_roboracer] [SIM=false|true] [TRAJ=iqp|sp|centerline] [OPP=false|true] [ORACLE=false|true] [MODE=h2h|qual|tt]
 	@if [ -f /.dockerenv ] || [ "$$(uname -s)" = "Linux" ]; then \
-		bash scripts/race/pitlane_session.sh "$(or $(MAP),ifac_roboracer)" "$(SIM)" "$(or $(TRAJ),minimum_curvature)"; \
+		bash scripts/race/pitlane_session.sh "$(or $(MAP),ifac_roboracer)" "$(SIM)" "$(OPP)" "$(OPP_TRAJ)" "$(OPP_SPEED)" "$(TRAJ)" "$(ORACLE)" "$(MODE)"; \
 	else \
-		docker compose exec -e CYCLONEDDS_URI="file:///etc/cyclonedds.xml" -it -u $(USER) $(SERVICE) bash scripts/race/pitlane_session.sh "$(or $(MAP),ifac_roboracer)" "$(SIM)" "$(or $(TRAJ),minimum_curvature)"; \
+		docker compose exec -e CYCLONEDDS_URI="file:///etc/cyclonedds.xml" -it -u $(USER) $(SERVICE) bash scripts/race/pitlane_session.sh "$(or $(MAP),ifac_roboracer)" "$(SIM)" "$(OPP)" "$(OPP_TRAJ)" "$(OPP_SPEED)" "$(TRAJ)" "$(ORACLE)" "$(MODE)"; \
 	fi
 
 profile: ## View or switch active racecar profile: make profile [CAR=ORIN1|SIM]
@@ -226,7 +226,7 @@ tuner: ## Launch Web Sector Tuner (speed & overtaking sectors): make tuner [PORT
 	@echo "Launching Web Sector Tuner using $(PYTHON)..."
 	@$(PYTHON) scripts/race/sector_tuner_web.py --port $(or $(PORT),8050)
 
-sim_tool: ## Launch Web Sim Obstacle Studio (place/drag obstacles & opponents): make sim_tool [MAP=ifac_roboracer] [PORT=8052]
+sim_tool: ## Launch Web Sim Obstacle Studio (place/drag obstacles & opponents; auto-runs Qualifying Referee in MODE=qual): make sim_tool [MAP=ifac_roboracer] [PORT=8052]
 	@echo "Launching Web Sim Obstacle Studio using $(PYTHON)..."
 	@$(PYTHON) scripts/sim/sim_obstacle_web.py $(if $(MAP),--map $(MAP),) --port $(or $(PORT),8052)
 
@@ -241,6 +241,26 @@ benchmark: ## Run raceline benchmark comparison across tracks
 	@echo "Running Benchmarks using $(PYTHON)..."
 	@$(PYTHON) scripts/benchmarks/benchmark_optimizers.py
 
+verify_h2h: ## Ground-truth H2H geometric overtake & zero-collision verifier: make verify_h2h [LAPS=5] [PASSES=1] [TIMEOUT=60]
+	@if [ -f /opt/ros/humble/setup.bash ]; then \
+		bash -c "source /opt/ros/humble/setup.bash && source out/install/setup.bash && python3 scripts/benchmarks/verify_h2h.py --laps $(or $(LAPS),5) --min-passes $(or $(PASSES),1) --timeout $(or $(TIMEOUT),60)"; \
+	else \
+		docker compose exec -it -u $(USER) $(SERVICE) bash -c "source /opt/ros/humble/setup.bash && source out/install/setup.bash && python3 scripts/benchmarks/verify_h2h.py --laps $(or $(LAPS),5) --min-passes $(or $(PASSES),1) --timeout $(or $(TIMEOUT),60)"; \
+	fi
+
+fuzz_h2h: ## Brute-force teleported H2H overtake matrix across track sectors: make fuzz_h2h [CASES=12] [GAP=2.2] [TIMEOUT=8]
+	@if [ -f /opt/ros/humble/setup.bash ]; then \
+		bash -c "source /opt/ros/humble/setup.bash && source out/install/setup.bash && python3 scripts/benchmarks/fuzz_overtake_matrix.py --cases $(or $(CASES),12) --gap $(or $(GAP),2.2) --timeout $(or $(TIMEOUT),8)"; \
+	else \
+		docker compose exec -it -u $(USER) $(SERVICE) bash -c "source /opt/ros/humble/setup.bash && source out/install/setup.bash && python3 scripts/benchmarks/fuzz_overtake_matrix.py --cases $(or $(CASES),12) --gap $(or $(GAP),2.2) --timeout $(or $(TIMEOUT),8)"; \
+	fi
+
+eval_h2h: ## Headless 4-mode H2H & Solo scorecard (0-100%): make eval_h2h [MAP=ifac_roboracer] [CELLS=solo_oracle,solo_sensor,h2h_oracle,h2h_sensor]
+	@if [ -f /opt/ros/humble/setup.bash ]; then \
+		python3 scripts/benchmarks/eval_h2h_scorecard.py --map $(or $(MAP),ifac_roboracer) $(if $(TRAJ),--traj $(TRAJ),) $(if $(CELLS),--cells $(CELLS),) $(if $(CASES),--fuzz-cases $(CASES),); \
+	else \
+		docker compose exec -T -e DISPLAY= -u $(USER) $(SERVICE) python3 scripts/benchmarks/eval_h2h_scorecard.py --map $(or $(MAP),ifac_roboracer) $(if $(TRAJ),--traj $(TRAJ),) $(if $(CELLS),--cells $(CELLS),) $(if $(CASES),--fuzz-cases $(CASES),); \
+	fi
 latency_check: ## Measure live end-to-end transport latency and node loop rates: make latency_check [DURATION=30]
 	@echo "Profiling live system latency & loop rates..."
 	@if [ -f /.dockerenv ] || [ "$$(uname -s)" = "Linux" ]; then \
@@ -276,7 +296,7 @@ pf_benchmark: ## Benchmark & tune Particle Filter parameters (RMSE & Raymarch FP
 record: ## Safe whitelisted rosbag logging without CPU/IO drop: make record [NAME=session1]
 	@BAG_NAME=$(or $(NAME),f1tenth_$$(date +%Y%m%d_%H%M%S)); \
 	BAG_DIR="assets/bags/$$BAG_NAME"; \
-	TOPICS="/drive /scan /odom /car_state/odom /tf /tf_static /telemetry /imu/data /imu/data_raw /sensors/core /sensors/imu/raw /state /lap_data /ackermann_cmd"; \
+	TOPICS="/drive /opp_drive /scan /odom /car_state/odom /opp_racecar/odom /tf /tf_static /telemetry /imu/data /imu/data_raw /sensors/core /sensors/imu/raw /state /lap_data /ackermann_cmd /perception/obstacles /sim/ego_collision /sim/collision_source"; \
 	echo "Starting safe whitelisted telemetry recording to $$BAG_DIR..."; \
 	mkdir -p assets/bags; \
 	if [ -f /.dockerenv ] || [ "$$(uname -s)" = "Linux" ]; then \

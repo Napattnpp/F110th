@@ -10,9 +10,9 @@ state_machine:
     volt_threshold: 9.5 # [V] voltage threshold below which we start screaming
 
     force_state: False  # force state to be the one specified in force_state_choice
-    enable_ftg_on_trailing_stall: True # Enable automatic FTG only after a sustained low-speed stall in TRAILING
-    ftg_threshold_speed: 0.35 # [m/s] TRAILING speed below which the fallback timer accumulates
-    ftg_timer_sec: 1.2 # [s] time below ftg_threshold_speed in TRAILING before switching to FTGONLY
+    ftg_disabled: True  # disable FTG (Follow the Gap) fallback mode when stuck trailing (preserves racing autonomy)
+    ftg_threshold_speed: 0.35 # [m/s] speed below which car is considered blocked/stuck in TRAILING
+    ftg_timer_sec: 2.0 # [s] time we have to stay slower than ftg_threshold_speed before activating FTG fallback
 
 
     splini_ttl: 0.8 # [s] ttl counter for validity of spliner waypoints
@@ -34,11 +34,10 @@ state_machine:
     cornering_yaw_rate_thresh: 0.45 # [rad/s] yaw rate threshold above which front wall proximity is treated as cornering, not a crash
     recovery_stop_time: 0.25 # [s] dwell time at complete standstill after crash before reversing
     recovery_reverse_speed: -0.7 # [m/s] reverse speed during recovery maneuver
-    recovery_min_reverse_time: 1.8 # [s] minimum reverse time for Ackermann turning clearance
-    recovery_max_reverse_time: 2.5 # [s] maximum time allowed for reversing
+    recovery_max_reverse_time: 1.5 # [s] maximum time allowed for reversing
     recovery_align_time: 0.8 # [s] stabilization time in FTG mode after reversing
     recovery_rear_min_dist: 0.15 # [m] minimum rear clearance to prevent reversing into opposite wall
-    recovery_front_safe_dist: 1.20 # [m] required front clearance to finish reversing
+    recovery_front_safe_dist: 0.70 # [m] required front clearance to finish reversing
 
     # Qualifying mode — lap-based auto-switch
     # Q1 (fast) -> Buffer 1 (slow) -> Q2 (avoidance ON) -> Buffer 2 (slow) -> Q3 (fast)

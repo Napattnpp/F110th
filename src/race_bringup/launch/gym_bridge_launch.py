@@ -30,7 +30,6 @@ from launch.conditions import IfCondition, LaunchConfigurationEquals
 from launch.substitutions import Command, LaunchConfiguration
 from launch_ros.actions import Node
 from ament_index_python.packages import get_package_share_directory
-from race_bringup.sim_start_pose import select_start_pose
 
 
 def _resolve_yaml_path(base_path: pathlib.Path) -> pathlib.Path:
@@ -102,7 +101,11 @@ def launch_setup(context, *args, **kwargs):
     with open(config, 'r') as config_file:
         config_dict = yaml.safe_load(config_file)
     bridge_params = config_dict.get('bridge', config_dict.get('/**'))['ros__parameters']
-    has_opp = bridge_params['num_agent'] > 1
+    num_agent_arg = LaunchConfiguration('num_agent').perform(context).strip()
+    num_agent = int(num_agent_arg) if num_agent_arg else int(bridge_params['num_agent'])
+    has_opp = num_agent > 1
+    oracle_arg_val = LaunchConfiguration('oracle').perform(context).strip().lower()
+    oracle_mode = oracle_arg_val in ('true', '1')
     teleop = bridge_params['kb_teleop']
     use_sim_time = bridge_params['use_sim_time']
     map_yaml_path_str = LaunchConfiguration('map_yaml_path').perform(context)
@@ -121,22 +124,54 @@ def launch_setup(context, *args, **kwargs):
     if foxglove_target_default not in ('browser', 'studio'):
         raise ValueError("config/foxglove/target must be either 'browser' or 'studio'.")
 
-    trajectory_type = LaunchConfiguration('trajectory_type').perform(context)
-
-    # Auto-resolve the start pose from the trajectory the global planner publishes.
+    # Auto-resolve initial pose from track raceline/centerline if default (0, 0)
     sx = float(bridge_params.get('sx', 0.0))
     sy = float(bridge_params.get('sy', 0.0))
     stheta = float(bridge_params.get('stheta', 0.0))
-    if sx == 0.0 and sy == 0.0:
-        map_dir = map_yaml_path.parent.parent
-        waypoint_file = map_dir / 'waypoints' / 'global_waypoints.json'
-        if not waypoint_file.is_file():
-            raise FileNotFoundError(
-                f"Cannot resolve simulator start pose: missing {waypoint_file}"
-            )
-        with waypoint_file.open('r') as waypoint_stream:
-            waypoint_document = yaml.safe_load(waypoint_stream)
-        sx, sy, stheta = select_start_pose(waypoint_document, trajectory_type)
+    sx1 = float(bridge_params.get('sx1', 40.0))
+    sy1 = float(bridge_params.get('sy1', 0.0))
+    stheta1 = float(bridge_params.get('stheta1', 0.0))
+    ego_start_s_str = LaunchConfiguration('ego_start_s').perform(context).strip()
+    opp_start_s_str = LaunchConfiguration('opp_start_s').perform(context).strip()
+    if (sx == 0.0 and sy == 0.0) or ego_start_s_str or opp_start_s_str:
+        map_parent = map_yaml_path.parent
+        # Try clean/../waypoints or clean/../raceline or map_dir
+        map_dirs = [map_parent.parent, map_parent]
+        candidates = []
+        for md in map_dirs:
+            candidates.extend(list((md / 'raceline').glob('*.csv')))
+            candidates.extend(list((md / 'waypoints').glob('*raceline*.csv')))
+            candidates.extend(list((md / 'centerline').glob('*.csv')))
+            candidates.extend(list(md.glob('*.csv')))
+        for c in candidates:
+            if c.exists():
+                try:
+                    pts = []
+                    with open(c, 'r') as cf:
+                        for line in cf:
+                            line = line.strip()
+                            if line.startswith('#') or not line or 'x_m' in line:
+                                continue
+                            parts = [p.strip() for p in (line.split(';') if ';' in line else line.split(','))]
+                            if len(parts) >= 4:
+                                pts.append((float(parts[0]), float(parts[1]), float(parts[2]), float(parts[3])))
+                    if pts:
+                        if ego_start_s_str:
+                            target_s = float(ego_start_s_str)
+                            ego_idx = min(range(len(pts)), key=lambda i: abs(pts[i][0] - target_s))
+                        else:
+                            ego_idx = 0
+                        _, sx, sy, stheta = pts[ego_idx]
+                        if has_opp and len(pts) > 1:
+                            if opp_start_s_str:
+                                target_os = float(opp_start_s_str)
+                                opp_idx = min(range(len(pts)), key=lambda i: abs(pts[i][0] - target_os))
+                            else:
+                                opp_idx = (ego_idx + 60) % len(pts)
+                            _, sx1, sy1, stheta1 = pts[opp_idx]
+                        break
+                except Exception:
+                    pass
 
     maps_root = _find_repo_root() / 'assets' / 'maps'
     try:
@@ -153,9 +188,14 @@ def launch_setup(context, *args, **kwargs):
             'use_sim_time_bridge': use_sim_time, # Whether to internally use and publish sim time
             'map_path': str(map_yaml_path.with_suffix('')),
             'sim_map_name': sim_map_name,
+            'oracle_mode': oracle_mode,
+            'num_agent': num_agent,
             'sx': sx,
             'sy': sy,
             'stheta': stheta,
+            'sx1': sx1,
+            'sy1': sy1,
+            'stheta1': stheta1,
             }], 
     )
     foxglove_host = LaunchConfiguration('foxglove_host')
@@ -348,7 +388,24 @@ def launch_setup(context, *args, **kwargs):
     ld.add_action(ego_robot_publisher)
     ld.add_action(foxglove_bridge_node)
     if has_opp:
+        opp_speed_scale_str = LaunchConfiguration('opp_speed_scale').perform(context).strip()
+        opp_traj_type_str = LaunchConfiguration('opp_traj_type').perform(context).strip()
+        opp_cfg = dict(config_dict.get('opp_driver', {}).get('ros__parameters', {}))
+        if opp_speed_scale_str:
+            opp_cfg['speed_scale'] = float(opp_speed_scale_str)
+        if opp_traj_type_str:
+            opp_cfg['traj_type'] = opp_traj_type_str
+        opp_params = [opp_cfg] if opp_cfg else [config]
         ld.add_action(opp_robot_publisher)
+        ld.add_action(
+            Node(
+                package='f1tenth_gym_ros',
+                executable='opp_driver',
+                name='opp_driver',
+                parameters=opp_params,
+                output='screen',
+            )
+        )
 
     return ld.entities
 
@@ -370,14 +427,39 @@ def generate_launch_description():
             description='Name or path of target map (e.g. ifac_roboracer)'
         ),
         DeclareLaunchArgument(
-            'trajectory_type',
-            default_value='minimum_curvature',
-            description='Trajectory used for simulator start pose and global waypoint publishing'
-        ),
-        DeclareLaunchArgument(
             'launch_map_server',
             default_value='true',
             description='Whether to launch map_server and lifecycle_manager in gym_bridge_launch'
+        ),
+        DeclareLaunchArgument(
+            'num_agent',
+            default_value='',
+            description='Override number of simulated agents (1 or 2)'
+        ),
+        DeclareLaunchArgument(
+            'opp_speed_scale',
+            default_value='',
+            description='Optional override for opp_driver speed_scale (defaults to SIM/sim.yaml)'
+        ),
+        DeclareLaunchArgument(
+            'opp_traj_type',
+            default_value='',
+            description='Optional override for opp_driver traj_type (defaults to SIM/sim.yaml)'
+        ),
+        DeclareLaunchArgument(
+            'ego_start_s',
+            default_value='',
+            description='Optional Frenet s [m] to spawn ego car for targeted sector testing'
+        ),
+        DeclareLaunchArgument(
+            'opp_start_s',
+            default_value='',
+            description='Optional Frenet s [m] to spawn opponent car for targeted sector testing'
+        ),
+        DeclareLaunchArgument(
+            'oracle',
+            default_value='false',
+            description='Independent oracle mode: publish Gym ground-truth obstacles to /perception/fake_obstacles'
         ),
         OpaqueFunction(function=launch_setup)
     ])

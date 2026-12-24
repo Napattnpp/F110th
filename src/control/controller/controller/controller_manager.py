@@ -1,4 +1,5 @@
 import os
+import math
 import yaml
 import rclpy
 import numpy as np
@@ -21,6 +22,7 @@ from frenet_conversion.frenet_converter import FrenetConverter
 from controller.map import MAP_Controller
 from controller.pp import PP_Controller
 from controller.ftg import FTG_Controller
+from controller.mppi import MPPI_Controller
 from rcl_interfaces.msg import ParameterValue, ParameterType, ParameterDescriptor, FloatingPointRange, IntegerRange
 from tf_transformations import quaternion_from_euler
 from race_bringup.parameter_event_handler import ParameterEventHandler
@@ -118,6 +120,8 @@ class Controller(Node):
 
         self.track_length = None
         self.opponent = None
+        self.global_wpnts_mppi = None
+        self.mppi_obstacles = np.empty((0, 5), dtype=np.float64)
         self.waypoint_array_in_map = None
         self.speed_now = None
         self.position_in_map = None
@@ -145,6 +149,10 @@ class Controller(Node):
         elif self.mode == "FTG":
             self.get_logger().info("Initializing FTG controller mode")
             self.prioritize_dyn = False
+        elif self.mode == "MPPI":
+            self.get_logger().info("Initializing LP-MPPI controller mode")
+            self.init_mppi_controller()
+            self.prioritize_dyn = True
         else:
             self.get_logger().error(f"Invalid mode: {self.mode}")
             return
@@ -299,6 +307,29 @@ class Controller(Node):
                 self.rate,
                 self.LUT_name)
         
+    def init_mppi_controller(self):
+        # Load l1_params so existing controller_manager parameter declarations stay valid
+        bringup_path = get_package_share_directory('race_bringup')
+        if self.sim:
+            config_path = os.path.join(bringup_path, 'config', 'SIM', 'l1_params.yaml')
+        else:
+            config_path = os.path.join(bringup_path, 'config', self.racecar_version, 'l1_params.yaml')
+            if not os.path.exists(config_path):
+                config_path = os.path.join(bringup_path, 'config', 'SIM', 'l1_params.yaml')
+        with open(config_path, 'r') as f:
+            self.l1_params = yaml.safe_load(f)['controller']['ros__parameters']
+
+        self.wheelbase = 0.33
+        try:
+            from race_bringup.profile_loader import load_profile
+            profile = load_profile()
+            self.wheelbase = float(profile['geometry_mass']['wheelbase'])
+        except Exception:
+            pass
+
+        self.mppi_controller = MPPI_Controller(wheelbase=self.wheelbase)
+        self.mppi_controller.warmup()
+
     def init_pp_controller(self):
 
         # get l1 parameres
@@ -471,6 +502,10 @@ class Controller(Node):
     def track_length_cb(self, data:WpntArray):
         self.track_length = data.wpnts[-1].s_m
         self.waypoints = np.array([[wpnt.x_m, wpnt.y_m, wpnt.psi_rad] for wpnt in data.wpnts])
+        self.global_wpnts_mppi = np.array([
+            [wpnt.x_m, wpnt.y_m, wpnt.psi_rad, wpnt.vx_mps, wpnt.d_left, wpnt.d_right, wpnt.kappa_radpm]
+            for wpnt in data.wpnts
+        ], dtype=np.float64)
 
     def obstacle_cb(self, data:ObstacleArray):
         if len(data.obstacles) > 0 and \
@@ -478,36 +513,43 @@ class Controller(Node):
             self.track_length is not None:
 
             self.opponent_s = None
+            static_flag = False # If we have a Static and a Dynamic obstacle we prefer the dynamic
             closest_opp = self.track_length
-            best_opp = None
-            max_trailing_dist = min(15.0, self.track_length * 0.4)
-
-            half_track = self.track_length / 2.0
             for obstacle in data.obstacles:
-                # Signed relative distance along track
-                rel_s = (obstacle.s_center - self.position_in_map_frenet[0] + half_track) % self.track_length - half_track
-                # Obstacles whose center is behind ego's rear axle (rel_s < 0.0) are already passed/alongside.
-                # Never allow obstacles behind ego to hijack trailing or hide forward obstacles!
-                if rel_s < 0.0 or rel_s > max_trailing_dist:
-                    continue  # Filter out obstacles behind or far out of range
-
-                opponent_dist = rel_s
-                if opponent_dist < closest_opp:
+                opponent_dist = (obstacle.s_start - self.position_in_map_frenet[0]) % self.track_length
+                if opponent_dist < closest_opp or (static_flag and not obstacle.is_static):
                     closest_opp = opponent_dist
                     opponent_static = obstacle.is_static
                     opponent_s = obstacle.s_center
                     opponent_d = obstacle.d_center
                     opponent_vs = obstacle.vs
                     opponent_visible = obstacle.is_visible
-                    best_opp = [opponent_s, opponent_d, opponent_vs, opponent_static, opponent_visible]
-
-            self.opponent = best_opp
-            self.opponent_ttl = 14
+                    if opponent_static:
+                        static_flag = self.prioritize_dyn # Chosen Obstacle is static
+                    else:
+                        static_flag = False # Chosen obstacle is dynamic
+                    self.opponent = [opponent_s, opponent_d, opponent_vs, opponent_static, opponent_visible]
         else:
-            if hasattr(self, 'opponent_ttl') and self.opponent_ttl > 0:
-                self.opponent_ttl -= 1
-            else:
-                self.opponent = None
+            self.opponent = None
+
+        # Populate full Cartesian obstacle list for MPPI [x, y, vx, vy, radius]
+        if len(data.obstacles) > 0 and hasattr(self, 'converter') and self.global_wpnts_mppi is not None:
+            obs_rows = []
+            s_arr = np.array([o.s_center for o in data.obstacles], dtype=np.float64)
+            d_arr = np.array([o.d_center for o in data.obstacles], dtype=np.float64)
+            xy = self.converter.get_cartesian(s_arr, d_arr)
+            for i, obstacle in enumerate(data.obstacles):
+                ox, oy = float(xy[0, i]), float(xy[1, i])
+                d2 = (self.global_wpnts_mppi[:, 0] - ox) ** 2 + (self.global_wpnts_mppi[:, 1] - oy) ** 2
+                wpsi = float(self.global_wpnts_mppi[int(np.argmin(d2)), 2])
+                vs = 0.0 if obstacle.is_static else float(obstacle.vs)
+                vx = vs * math.cos(wpsi)
+                vy = vs * math.sin(wpsi)
+                rad = max(0.18, 0.5 * float(obstacle.size))
+                obs_rows.append([ox, oy, vx, vy, rad])
+            self.mppi_obstacles = np.array(obs_rows, dtype=np.float64)
+        else:
+            self.mppi_obstacles = np.empty((0, 5), dtype=np.float64)
 
     def odom_cb(self, data: Odometry):
         self.speed_now = data.twist.twist.linear.x
@@ -556,6 +598,17 @@ class Controller(Node):
     def state_cb(self, data):
         self.state = data.data
 
+    def mppi_cycle(self):
+        speed, steering_angle, idx_nearest = self.mppi_controller.main_loop(
+            self.position_in_map,
+            self.speed_now,
+            self.global_wpnts_mppi,
+            self.mppi_obstacles,
+        )
+        self.visualize_steering(steering_angle)
+        self.l1_pub.publish(Point(x=float(idx_nearest), y=0.0))
+        return speed, steering_angle
+
     def map_cycle(self):
         speed, acceleration, jerk, steering_angle, L1_point, L1_distance, idx_nearest_waypoint = self.map_controller.main_loop(self.state,
                                                                                                                     self.position_in_map,
@@ -575,7 +628,17 @@ class Controller(Node):
             self.get_logger().warning("[controller_manager] Received no local wpnts. STOPPING!!")
             speed = 0.0
             steering_angle = 0.0
-        self.publish_trailing_metrics(self.map_controller)
+        self.map_controller.flag1 = False
+        
+        # Publish PID data of the Trailing controller for tuning
+        if self.map_controller.flag1 == True:
+            pid_msg = self.create_pid_msg(self.map_controller.gap_should, 
+                                            self.map_controller.gap, 
+                                            self.map_controller.gap_error, 
+                                            self.map_controller.v_diff, 
+                                            self.map_controller.i_gap, 
+                                            self.map_controller.trailing_command)
+            self.gap_data.publish(pid_msg)
             
         return speed, steering_angle
     
@@ -593,32 +656,23 @@ class Controller(Node):
         self.visualize_trailing_opponent()
         self.l1_pub.publish(Point(x=float(idx_nearest_waypoint), y=L1_distance))
         
-        
         self.waypoint_safety_counter += 1
         if self.waypoint_safety_counter >= self.rate/self.state_machine_rate* 10: #we can use the same waypoints for 5 cycles
             self.get_logger().warning("[controller_manager] Received no local wpnts. STOPPING!!")
             speed = 0.0
             steering_angle = 0.0
-        self.publish_trailing_metrics(self.pp_controller)
+        self.pp_controller.flag1 = False
+        
+        # Publish PID data of the Trailing controller for tuning
+        if self.pp_controller.flag1 == True:
+            pid_msg = self.create_pid_msg(self.pp_controller.gap_should, 
+                                            self.pp_controller.gap, 
+                                            self.pp_controller.gap_error, 
+                                            self.pp_controller.v_diff, 
+                                            self.pp_controller.i_gap, 
+                                            self.pp_controller.trailing_command)
+            self.gap_data.publish(pid_msg)
         return speed, steering_angle
-
-    def publish_trailing_metrics(self, controller):
-        """Publish the computed gap-controller values while actively trailing."""
-        if self.state not in ("TRAILING", "StateType.TRAILING") or self.opponent is None:
-            return
-
-        values = (
-            controller.gap_should,
-            controller.gap,
-            controller.gap_error,
-            controller.v_diff,
-            controller.i_gap,
-            controller.trailing_command,
-        )
-        if any(value is None or not np.isfinite(float(value)) for value in values):
-            return
-
-        self.gap_data.publish(self.create_pid_msg(*values))
 
     def ftg_cycle(self):
         if self.ftg_controller is None:
@@ -661,11 +715,11 @@ class Controller(Node):
                 # Indices [0.55n:0.75n] are +13.5 to +67.5 deg (LEFT side)
                 right_mean = float(np.nanmean(self.scan.ranges[int(n*0.25):int(n*0.45)]))
                 left_mean = float(np.nanmean(self.scan.ranges[int(n*0.55):int(n*0.75)]))
-                # If left wall is closer (left_mean <= right_mean), reverse-steer left (+0.36)
+                # If left wall is closer (left_mean <= right_mean), reverse-steer left (+0.22)
                 # so the rear swings left and the front swings RIGHT into open space away from the left wall
-                steer = 0.36 if left_mean <= right_mean else -0.36
+                steer = 0.22 if left_mean <= right_mean else -0.22
             else:
-                steer = 0.36 if getattr(self, 'recovery_steer_dir', 1.0) >= 0 else -0.36
+                steer = 0.22 if getattr(self, 'recovery_steer_dir', 1.0) >= 0 else -0.22
             self.get_logger().info(f"[RECOVERY_REVERSE] Executing reverse maneuver (v={speed} m/s, steer={steer:.2f} rad)", throttle_duration_sec=0.5)
         elif self.state == "RECOVERY_ALIGN":
             speed, steer = self.ftg_cycle()
@@ -679,6 +733,8 @@ class Controller(Node):
             speed, steer = self.map_cycle()
         elif self.mode == "PP":
             speed, steer = self.pp_cycle()
+        elif self.mode == "MPPI":
+            speed, steer = self.mppi_cycle()
         elif self.mode == "FTG":
             speed, steer = self.ftg_cycle()
         else:

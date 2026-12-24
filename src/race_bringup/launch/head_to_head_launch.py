@@ -42,7 +42,7 @@ def generate_launch_description():
     ctrl_algo_arg = DeclareLaunchArgument(
         'ctrl_algo',
         default_value='MAP',
-        description='Control algorithm: MAP / PP'
+        description='Control algorithm: MAP / PP / MPPI'
     )
     measure_arg = DeclareLaunchArgument(
         'measure',
@@ -58,6 +58,11 @@ def generate_launch_description():
         'sim',
         default_value='false',
         description='Simulation mode: true/false'
+    )
+    oracle_arg = DeclareLaunchArgument(
+        'oracle',
+        default_value='false',
+        description='When true, skip LiDAR detect and rely on /perception/fake_obstacles'
     )
 
     resolved_racecar_version = PythonExpression([
@@ -127,7 +132,8 @@ def generate_launch_description():
             perception_source,
             launch_arguments={
                 'param_file': os.path.join(pkg_bringup, 'config', 'opponent_tracker_params.yaml'),
-                'enable_fake_obstacles': 'false'
+                'enable_fake_obstacles': 'false',
+                'oracle': LaunchConfiguration('oracle'),
             }.items()
         )
 
@@ -139,6 +145,7 @@ def generate_launch_description():
         ctrl_algo_arg,
         measure_arg,
         enable_recovery_arg,
+        oracle_arg,
     ]
     if controller_launch is not None:
         actions.append(controller_launch)

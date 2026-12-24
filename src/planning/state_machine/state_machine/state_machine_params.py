@@ -216,27 +216,13 @@ class StateMachineParams:
         node.set_descriptor("ftg_threshold_speed", descriptor=descriptor)
         self.ftg_threshold_speed: float = node.get_parameter("ftg_threshold_speed").value
 
-        default_enable_ftg = False
-        if node.has_parameter("ftg_disabled"):
-            legacy_disabled = bool(node.get_parameter("ftg_disabled").value)
-            default_enable_ftg = not legacy_disabled
-            if hasattr(node, "get_logger"):
-                node.get_logger().warn(
-                    f"[state_machine_params] Deprecated parameter 'ftg_disabled' ({legacy_disabled}) detected; "
-                    f"mapping to enable_ftg_on_trailing_stall = {default_enable_ftg}."
-                )
-
-        ftg_fallback_name = "enable_ftg_on_trailing_stall"
         descriptor = ParameterDescriptor(
-            description="Enable automatic FTG after a sustained low-speed stall in TRAILING.\n",
+            description="Flag to disable FTG (Follow the Gap) fallback mode when stuck trailing\n",
             read_only=False,
             type=ParameterType.PARAMETER_BOOL,
         )
-        if node.has_parameter(ftg_fallback_name):
-            node.set_descriptor(ftg_fallback_name, descriptor=descriptor)
-        else:
-            node.declare_parameter(ftg_fallback_name, default_enable_ftg, descriptor=descriptor)
-        self.enable_ftg_on_trailing_stall: bool = node.get_parameter(ftg_fallback_name).value
+        node.set_descriptor("ftg_disabled", descriptor=descriptor)
+        self.ftg_disabled: bool = node.get_parameter("ftg_disabled").value
 
         # --- Qualifying mode parameters ---
         descriptor = ParameterDescriptor(
@@ -311,6 +297,12 @@ class StateMachineParams:
                 to_value=1.0,
                 step=0.05)]
         )
+        if node.has_parameter("q2_speed_scale"):
+            node.set_descriptor("q2_speed_scale", descriptor=descriptor)
+        else:
+            node.declare_parameter("q2_speed_scale", 0.9, descriptor=descriptor)
+        self.q2_speed_scale: float = node.get_parameter("q2_speed_scale").value
+
         descriptor = ParameterDescriptor(
             description="Speed boost fraction published during OVERTAKE mode (0.1–1.5)\n",
             read_only=False,
@@ -338,8 +330,7 @@ class StateMachineParams:
         self.stuck_time_threshold: float = float(_get_or_decl("stuck_time_threshold", 0.25))
         self.recovery_stop_time: float = float(_get_or_decl("recovery_stop_time", 0.25))
         self.recovery_reverse_speed: float = float(_get_or_decl("recovery_reverse_speed", -0.7))
-        self.recovery_min_reverse_time: float = float(_get_or_decl("recovery_min_reverse_time", 1.8))
-        self.recovery_max_reverse_time: float = float(_get_or_decl("recovery_max_reverse_time", 2.5))
+        self.recovery_max_reverse_time: float = float(_get_or_decl("recovery_max_reverse_time", 1.5))
         self.recovery_align_time: float = float(_get_or_decl("recovery_align_time", 0.8))
         self.recovery_rear_min_dist: float = float(_get_or_decl("recovery_rear_min_dist", 0.35))
         self.recovery_front_safe_dist: float = float(_get_or_decl("recovery_front_safe_dist", 0.70))

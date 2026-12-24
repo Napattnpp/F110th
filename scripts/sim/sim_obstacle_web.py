@@ -25,6 +25,7 @@ import sys
 import json
 import math
 import time
+import random
 import io
 import threading
 import argparse
@@ -343,15 +344,21 @@ except ImportError:
     ROS_AVAILABLE = False
 
 class SimObstacleRosNode:
-    def __init__(self, store: ScenarioStore, mode: str = 'sensor'):
+    def __init__(self, store: ScenarioStore, mode: str = 'sensor', qual_referee: bool = False):
         if mode not in ('sensor', 'oracle'):
             raise ValueError("mode must be 'sensor' or 'oracle'")
         self.store = store
         self.mode = mode
+        self.qual_referee = qual_referee
+        self.qual_phase = None
+        self.qual_spawned_for_run = False
         self.node = None
         self.pub_obstacles = None
         self.pub_markers = None
         self.sub_odom = None
+        self.sub_qual = None
+        self.sub_wpnts = None
+        self.live_wpnts = []
         self.thread = None
         self.prev_marker_ids = set()
 
@@ -377,6 +384,10 @@ class SimObstacleRosNode:
                 )
             self.pub_markers = self.node.create_publisher(MarkerArray, '/perception/dummy_obstacle_markers', 10)
             self.sub_odom = self.node.create_subscription(Odometry, '/car_state/odom', self._odom_cb, 10)
+            from std_msgs.msg import String as RosString
+            from f110_msgs.msg import WpntArray
+            self.sub_qual = self.node.create_subscription(RosString, '/qualifying/info', self._qual_cb, 10)
+            self.sub_wpnts = self.node.create_subscription(WpntArray, '/global_waypoints', self._wpnts_cb, 10)
 
             timer_period = 0.05 # 20 Hz
             self.node.create_timer(timer_period, self._publish_cycle)
@@ -396,8 +407,94 @@ class SimObstacleRosNode:
         vs = msg.twist.twist.linear.x
         self.store.set_ego_pose({'x': p.x, 'y': p.y, 'yaw': yaw, 'vs': vs})
 
+    def _wpnts_cb(self, msg: Any):
+        if not self.live_wpnts and getattr(msg, "wpnts", None):
+            self.live_wpnts = [
+                {
+                    "s": float(w.s_m),
+                    "d_left": float(w.d_left),
+                    "d_right": float(w.d_right),
+                    "kappa": float(w.kappa_radpm),
+                    "psi": float(w.psi_rad),
+                }
+                for w in msg.wpnts
+            ]
+
+    def _qual_cb(self, msg: Any):
+        try:
+            d = json.loads(msg.data)
+            mode = d.get("mode", "")
+            phase = d.get("phase", "")
+        except Exception:
+            return
+        is_qual = (mode == "qualifying")
+        if not is_qual:
+            self.qual_phase = None
+            return
+        if self.qual_phase != phase:
+            action = "hiding scenario obstacles" if phase in ("Q1", "Buffer 2", "Q3") else "publishing scenario obstacles"
+            print(f"[QUAL] Phase {phase}: {action}.", flush=True)
+        self.qual_phase = phase
+
+    def _spawn_random_qual_obstacles(self):
+        with self.store.lock:
+            m = self.store.current_map
+            track_info = self.store.map_tracks.get(m)
+            wpnts = self.live_wpnts if self.live_wpnts else (track_info.get("waypoints", []) if track_info else self.store.waypoints)
+            track_len = self.live_wpnts[-1]["s"] if self.live_wpnts else (track_info.get("track_length", 0.0) if track_info else self.store.track_length)
+            if not wpnts or track_len <= 4.0:
+                return
+            def _has_room(idx_c: int) -> bool:
+                w_c = wpnts[idx_c]
+                s_c = float(w_c.get("s", 0.0))
+                if not (2.0 <= s_c <= track_len - 2.0) or abs(float(w_c.get("kappa", 0.0))) >= 0.22:
+                    return False
+                # Check ±2.0m neighborhood so avoidance spline has clearance through entry/exit
+                for w_n in wpnts:
+                    ds = abs(float(w_n.get("s", 0.0)) - s_c)
+                    if ds <= 2.0:
+                        dl_n = float(w_n.get("d_left", 0.5))
+                        dr_n = abs(float(w_n.get("d_right", -0.5)))
+                        if max(dl_n - 0.15, dr_n - 0.15) < 0.60:
+                            return False
+                return True
+
+            candidates = [wpnts[i] for i in range(len(wpnts)) if _has_room(i)]
+            if len(candidates) < 2:
+                candidates = [w for w in wpnts if 1.8 <= float(w.get("s", 0.0)) <= (track_len - 1.8)] or list(wpnts)
+            min_sep = max(4.0, 0.20 * track_len)
+            w1 = random.choice(candidates)
+            s1 = float(w1.get("s", 0.0))
+            far = [
+                w for w in candidates
+                if min(abs(float(w.get("s", 0.0)) - s1), track_len - abs(float(w.get("s", 0.0)) - s1)) >= min_sep
+            ]
+            w2 = random.choice(far if far else candidates)
+            new_obs = []
+            for idx, w in enumerate((w1, w2), start=1):
+                s_val = float(w.get("s", 0.0))
+                d_val = 0.0
+                x_val, y_val, psi_val = self.store._frenet_to_cartesian_locked(s_val, d_val, m)
+                new_obs.append({
+                    "id": idx,
+                    "type": "static",
+                    "s": round(s_val, 2),
+                    "d": d_val,
+                    "x": round(x_val, 3),
+                    "y": round(y_val, 3),
+                    "yaw": float(psi_val),
+                    "size": 0.40,
+                    "width": 0.30,
+                    "is_static": True,
+                })
+        self.store.set_obstacles(new_obs)
+        print(f"[QUAL REFEREE] Spawned 2 random static obstacles for Buffer 1 / Q2 at s={[o['s'] for o in new_obs]}", flush=True)
+
     def _publish_cycle(self):
-        obs_list = self.store.get_obstacles()
+        if self.qual_phase in ("Q1", "Buffer 2", "Q3"):
+            obs_list = []
+        else:
+            obs_list = self.store.get_obstacles()
         obs_msg = ObstacleArray()
         obs_msg.header.stamp = self.node.get_clock().now().to_msg()
         obs_msg.header.frame_id = 'frenet'
@@ -435,6 +532,9 @@ class SimObstacleRosNode:
 
         for o in obs_list:
             is_static = bool(o.get('is_static', True))
+            if self.mode == 'sensor' and not is_static:
+                # Dynamic opponents in sensor mode are simulated natively by Gym (num_agent:=2).
+                continue
             s = float(o.get('s', 0.0))
             d = float(o.get('d', 0.0))
             size = float(o.get('size', 0.40))
@@ -1826,6 +1926,10 @@ def main():
         "--mode", choices=("sensor", "oracle"), default="sensor",
         help="sensor: Gym ray-casts actors into /scan; oracle: publish known obstacles for planner-only tests",
     )
+    parser.add_argument(
+        "--qual", action="store_true",
+        help="Qualifying Auto-Referee: clear Q1/Q3, spawn 2 random <0.5m static obstacles on Buffer 1 -> Q2",
+    )
     args = parser.parse_args()
 
     active_map = args.map if args.map else detected_map
@@ -1854,7 +1958,7 @@ def main():
     motion_thread.start()
 
     # Start ROS 2 Bridge if available
-    ros_bridge = SimObstacleRosNode(STORE, mode=args.mode)
+    ros_bridge = SimObstacleRosNode(STORE, mode=args.mode, qual_referee=args.qual)
     ros_bridge.start()
 
     server = HTTPServer(('0.0.0.0', args.port), SimStudioHandler)
