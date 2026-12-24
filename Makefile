@@ -8,7 +8,7 @@ ORIGINAL_XAUTHORITY := $(XAUTHORITY)
 -include .env
 export
 
-.PHONY: help setup bootstrap configure build up attach stop clean push prune tuner optimize start_line benchmark monitor profile init_map finish_map clean_map clean_web map_status map_pipeline hardware_check network_check
+.PHONY: help setup bootstrap configure build up attach stop clean push prune tuner optimize start_line benchmark monitor profile init_map finish_map clean_map clean_web map_status map_pipeline hardware_check network_check eval_h2h
 
 ifneq ($(wildcard /.dockerenv),)
     PYTHON := python3
@@ -253,6 +253,13 @@ fuzz_h2h: ## Brute-force teleported H2H overtake matrix across track sectors: ma
 		bash -c "source /opt/ros/humble/setup.bash && source out/install/setup.bash && python3 scripts/benchmarks/fuzz_overtake_matrix.py --cases $(or $(CASES),12) --gap $(or $(GAP),2.2) --timeout $(or $(TIMEOUT),8)"; \
 	else \
 		docker compose exec -it -u $(USER) $(SERVICE) bash -c "source /opt/ros/humble/setup.bash && source out/install/setup.bash && python3 scripts/benchmarks/fuzz_overtake_matrix.py --cases $(or $(CASES),12) --gap $(or $(GAP),2.2) --timeout $(or $(TIMEOUT),8)"; \
+	fi
+
+eval_h2h: ## Headless 4-mode H2H & Solo scorecard (0-100%): make eval_h2h [MAP=ifac_roboracer] [CELLS=solo_oracle,solo_sensor,h2h_oracle,h2h_sensor]
+	@if [ -f /opt/ros/humble/setup.bash ]; then \
+		python3 scripts/benchmarks/eval_h2h_scorecard.py --map $(or $(MAP),ifac_roboracer) $(if $(TRAJ),--traj $(TRAJ),) $(if $(CELLS),--cells $(CELLS),) $(if $(CASES),--fuzz-cases $(CASES),); \
+	else \
+		docker compose exec -T -e DISPLAY= -u $(USER) $(SERVICE) python3 scripts/benchmarks/eval_h2h_scorecard.py --map $(or $(MAP),ifac_roboracer) $(if $(TRAJ),--traj $(TRAJ),) $(if $(CELLS),--cells $(CELLS),) $(if $(CASES),--fuzz-cases $(CASES),); \
 	fi
 
 latency_check: ## Measure live end-to-end transport latency and node loop rates: make latency_check [DURATION=30]
