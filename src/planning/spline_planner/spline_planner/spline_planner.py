@@ -956,7 +956,7 @@ class ObstacleSpliner(Node):
                 curvatures = np.convolve(padded, np.ones(5) / 5.0, mode='valid')
 
             # Physical lateral velocity limit under available tire friction (v_lat = sqrt(a_lat / kappa))
-            eff_alat = min(float(self.spline_max_alat), 3.8)
+            eff_alat = float(self.spline_max_alat)
             v_lat_limits = np.sqrt(eff_alat / np.maximum(curvatures, 0.05))
 
             # Curvature-gated velocity profiling adhering to tire friction ellipse
@@ -990,14 +990,14 @@ class ObstacleSpliner(Node):
                     if hasattr(closest_obs, 'vs') and float(closest_obs.vs) > 0.0:
                         v_min_pass = min(float(closest_obs.vs) + min_pass_delta_v, self.gb_vmax)
                         v_boosted = max(v_boosted, v_min_pass)
-                    v_target = min(v_boosted, v_lat_limits[i], self.gb_vmax, 3.8)
+                    v_target = min(v_boosted, v_lat_limits[i], self.gb_vmax)
 
-                # Wall-proximity speed taper: prevent high-speed lateral overshoot when passing near barriers
+                # Wall-proximity speed taper: prevent high-speed lateral overshoot only when genuinely tight to barriers
                 di = float(evasion_d[i])
                 wall_clr = (w_gb.d_left - di) if di >= 0.0 else (abs(w_gb.d_right) - abs(di))
-                if wall_clr < 0.45:
-                    taper_frac = float(np.clip((wall_clr - 0.18) / 0.27, 0.0, 1.0))
-                    v_wall_cap = 2.4 + 1.4 * taper_frac
+                if wall_clr < 0.32:
+                    taper_frac = float(np.clip((wall_clr - 0.18) / 0.14, 0.0, 1.0))
+                    v_wall_cap = 3.0 + max(0.0, float(self.gb_vmax) - 3.0) * taper_frac
                     v_target = min(v_target, v_wall_cap)
 
                 v_targets[i] = min(v_target, v_lat_limits[i])

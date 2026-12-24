@@ -254,11 +254,11 @@ class MAP_Controller:
                 if is_opp_static:
                     if 0.0 < gap <= 0.65 and lat_sep < 0.28:
                         speed_command = 0.0
-                elif 0.0 < gap < 1.55 and lat_sep < 0.40:
-                    if gap <= 0.90:
+                elif 0.0 < gap < 1.15 and lat_sep < 0.28:
+                    if gap <= 0.70:
                         speed_command = 0.0
                     else:
-                        speed_command = min(speed_command, opp_v * (gap - 0.90) / 0.65)
+                        speed_command = min(speed_command, opp_v * (gap - 0.70) / 0.45)
 
         speed_command = self.speed_adjust_lat_err(speed_command, lat_e_norm)
 
