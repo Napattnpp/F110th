@@ -586,10 +586,10 @@ class ObstacleSpliner(Node):
                 return "", 0.0
 
         # 4. Both sides have sufficient clearance:
-        # If obstacle is clearly shifted to one side (|obs_d_center| >= 0.02m), pass on the OPEN side!
-        elif obs_d_center >= 0.02 and right_gap >= nominal_safe_space:
+        # If obstacle is clearly shifted to one side (|obs_d_center| >= 0.08m), pass on the OPEN side!
+        elif obs_d_center >= 0.08 and right_gap >= nominal_safe_space:
             return "right", candidate_d_apex_right
-        elif obs_d_center <= -0.02 and left_gap >= nominal_safe_space:
+        elif obs_d_center <= -0.08 and left_gap >= nominal_safe_space:
             return "left", candidate_d_apex_left
         else:
             # Obstacle centered on raceline: pick the side with larger physical track clearance
@@ -830,16 +830,47 @@ class ObstacleSpliner(Node):
                     d_cand = np.clip(spatial_spline(s_cand), min(0.0, cand_d_apex), max(0.0, cand_d_apex))
                     s_cand_wrapped = s_cand % self.gb_max_s
 
-                    # Feasibility Check A (Priority 2): Full-Horizon Track Boundary Clearance
+                    # Feasibility Check A (Priority 2): Corridor-Safe Envelope Clamping + Plateau Clearance
+                    # Smoothly pull entry/exit ramps inside narrowing corner walls instead of dropping ot=0,
+                    # while strictly enforcing wall bounds everywhere and obstacle clearance across the plateau.
+                    d_lo = np.empty(len(s_cand_wrapped), dtype=np.float64)
+                    d_hi = np.empty(len(s_cand_wrapped), dtype=np.float64)
                     spatially_feasible = True
                     for i in range(len(s_cand_wrapped)):
                         idx = self.get_closest_glb_wpnt_idx(s_cand_wrapped[i])
                         w = gb_wpnts[idx]
-                        di = d_cand[i]
-                        clearance = (w.d_left - di) if di >= 0 else (abs(w.d_right) - abs(di))
-                        if clearance < eff_bound_mindist:
+                        lo_i = -(abs(w.d_right) - eff_bound_mindist)
+                        hi_i = w.d_left - eff_bound_mindist
+                        if lo_i > hi_i:
                             spatially_feasible = False
                             break
+                        d_lo[i] = lo_i
+                        d_hi[i] = hi_i
+
+                    if spatially_feasible:
+                        d_clamped = np.clip(d_cand, d_lo, d_hi)
+                        if len(d_clamped) >= 5:
+                            pad = np.pad(d_clamped, (2, 2), mode='edge')
+                            d_clamped = np.clip(np.convolve(pad, np.ones(5) / 5.0, mode='valid'), d_lo, d_hi)
+                        d_cand = d_clamped
+
+                        # Verify obstacle clearance strictly across the parallel plateau around s_apex
+                        obs_rad_chk = max(
+                            0.12,
+                            abs(
+                                getattr(closest_obs, 'd_left', closest_obs.d_center + 0.15)
+                                - getattr(closest_obs, 'd_right', closest_obs.d_center - 0.15)
+                            ) / 2.0,
+                        )
+                        plateau_mask = (s_cand >= (s_apex - 0.8)) & (s_cand <= (s_apex + 1.2))
+                        if np.any(plateau_mask):
+                            plateau_d = d_cand[plateau_mask]
+                            if cand_side == "left":
+                                min_obs_clr = float(np.min(plateau_d - (closest_obs.d_center + obs_rad_chk)))
+                            else:
+                                min_obs_clr = float(np.min((closest_obs.d_center - obs_rad_chk) - plateau_d))
+                            if min_obs_clr < 0.16:
+                                spatially_feasible = False
                     if spatially_feasible:
                         break
 

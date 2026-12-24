@@ -291,10 +291,17 @@ class StateMachine(Node):
             self.last_valid_avoidance_wpnts = data.wpnts.copy()
         else:
             self.avoidance_wpnts = data
-            # Explicit empty spline from planner: keep brief 0.15s glitch debounce, then abort stale rejoin
-            max_empty_ttl = max(1, int(0.15 * self.params.rate_hz))
-            if self.splini_ttl_counter > max_empty_ttl:
-                self.splini_ttl_counter = max_empty_ttl
+            # While physically alongside an opponent in OVERTAKE, never collapse TTL to 0.15s:
+            # wiping last_valid_avoidance_wpnts forces Overtaking() back to GlobalTracking() (d=0) into the opponent.
+            if self.state == StateType.OVERTAKE and self._check_alongside_obstacle:
+                min_alongside_ttl = max(1, int(1.0 * self.params.rate_hz))
+                if self.splini_ttl_counter < min_alongside_ttl:
+                    self.splini_ttl_counter = min_alongside_ttl
+            else:
+                # Explicit empty spline from planner: keep brief 0.15s glitch debounce, then abort stale rejoin
+                max_empty_ttl = max(1, int(0.15 * self.params.rate_hz))
+                if self.splini_ttl_counter > max_empty_ttl:
+                    self.splini_ttl_counter = max_empty_ttl
 
     def obstacles_cb(self, data):
         if len(data.obstacles) != 0:
@@ -1378,9 +1385,10 @@ class StateMachine(Node):
             self.splini_ttl_counter -= 1
             # Once ttl has reached 0 we overwrite the avoidance waypoints with the empty waypoints
             if self.splini_ttl_counter <= 0:
-                self.last_valid_avoidance_wpnts = None
-                self.avoidance_wpnts = WpntArray()
-                self.splini_ttl_counter = -1
+                if not (self.state == StateType.OVERTAKE and self._check_alongside_obstacle):
+                    self.last_valid_avoidance_wpnts = None
+                    self.avoidance_wpnts = WpntArray()
+                    self.splini_ttl_counter = -1
 
     def _handle_qualifying_logic(self):
         """Removes fake obstacles during Qualifying if any existed. (Now handled externally)"""
