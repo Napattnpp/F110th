@@ -563,8 +563,9 @@ class StateMachine(Node):
         half_track = self.track_length / 2.0
         for obs in (self.obstacles or []):
             rel_s = (obs.s_center - self.cur_s + half_track) % self.track_length - half_track
-            # Physical obstacle influence window (-1.5m behind to +1.5m ahead)
-            if -1.5 <= rel_s <= 1.5:
+            # Physical car overlap window: obs from 0.85m behind ego to 0.65m ahead of ego
+            # (> +0.65m means ego is still behind opp's rear bumper and can safely abort to TRAILING)
+            if -0.85 <= rel_s <= 0.65:
                 self.last_alongside_obs = (obs.s_center, float(getattr(obs, 'vs', 0.0)), now_sec)
                 return True
 
@@ -575,7 +576,7 @@ class StateMachine(Node):
             if 0.0 <= dt <= 1.0:
                 s_est = (s0 + max(0.0, vs0) * dt) % self.track_length
                 rel_s = (s_est - self.cur_s + half_track) % self.track_length - half_track
-                if -1.5 <= rel_s <= 1.5:
+                if -0.85 <= rel_s <= 0.65:
                     return True
         return False
 
