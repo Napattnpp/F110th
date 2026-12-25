@@ -18,9 +18,9 @@ class LiDARCBFShield:
         wheelbase: float = 0.33,
         max_steer: float = 0.40,
         t_delay: float = 0.045,
-        dt_shield: float = 0.12,
-        h_margin: float = 0.22,
-        cbf_alpha: float = 0.45,
+        dt_shield: float = 0.10,
+        h_margin: float = 0.18,
+        cbf_alpha: float = 0.48,
         chassis_x_min: float = -0.25,
         chassis_x_max: float = 0.08,
         chassis_y_half: float = 0.18,
@@ -107,8 +107,8 @@ class LiDARCBFShield:
         if len(px) == 0:
             return float(speed_cmd), float(steer_cmd)
 
-        # Current minimum body clearance in front corridor
-        front_mask = np.abs(a_v) <= 0.78  # +/- 45 deg
+        # Current minimum body clearance in front bumper corridor (+/- 26 deg)
+        front_mask = np.abs(a_v) <= 0.45
         if not np.any(front_mask):
             return float(speed_cmd), float(steer_cmd)
 
@@ -122,8 +122,9 @@ class LiDARCBFShield:
         x_next = v_eff * math.cos(half_dyaw) * dt
         y_next = v_eff * math.sin(half_dyaw) * dt
 
-        # Check predicted clearance to all front-hemisphere points
-        d_next = np.hypot(px - x_next, py - y_next)
+        # Check predicted clearance against forward-cone points (avoid false braking on side-passed obstacles)
+        fwd_cone = np.abs(a_v) <= 0.95
+        d_next = np.hypot(px[fwd_cone] - x_next, py[fwd_cone] - y_next)
         h_next = float(np.min(d_next)) - self.h_margin
 
         # Discrete-Time CBF condition: h_{t+1} >= (1 - alpha) * h_t
@@ -132,18 +133,18 @@ class LiDARCBFShield:
             return float(speed_cmd), float(steer_cmd)
 
         # Violation: smoothly taper speed to satisfy barrier
-        safe_v = max(0.0, (max(0.0, h_now) - 0.03) / max(dt, 1e-3))
+        safe_v = max(0.0, (max(0.0, h_now) - 0.02) / max(dt, 1e-3))
         out_speed = min(float(speed_cmd), safe_v)
         out_steer = float(steer_cmd)
 
-        # Gentle steering nudge away from closer wall/obstacle when close
-        if h_now < 0.35:
+        # Steer actively toward wider open side when facing an obstacle straight ahead
+        if h_now < 0.45:
             left_m = (a_v >= 0.22) & (a_v <= 1.25)
             right_m = (a_v <= -0.22) & (a_v >= -1.25)
             left_clr = float(np.min(r_med[left_m])) if np.any(left_m) else 2.0
             right_clr = float(np.min(r_med[right_m])) if np.any(right_m) else 2.0
-            if abs(left_clr - right_clr) > 0.08:
-                nudge = 0.12 if left_clr > right_clr else -0.12
+            if abs(left_clr - right_clr) > 0.06:
+                nudge = 0.18 if left_clr > right_clr else -0.18
                 out_steer = max(-self.max_steer, min(self.max_steer, out_steer + nudge))
 
         return float(out_speed), float(out_steer)

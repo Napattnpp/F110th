@@ -407,7 +407,7 @@ class Controller(Node):
                 pass
 
         t_delay = float(self.get_parameter('lattice_t_delay').value) if self.has_parameter('lattice_t_delay') else 0.045
-        mu_eff = float(self.get_parameter('lattice_mu_eff').value) if self.has_parameter('lattice_mu_eff') else 0.72
+        mu_eff = float(self.get_parameter('lattice_mu_eff').value) if self.has_parameter('lattice_mu_eff') else 0.78
         max_steer_rate = float(self.get_parameter('lattice_max_steer_rate').value) if self.has_parameter('lattice_max_steer_rate') else 2.8
 
         self.lattice_planner = FrenetLatticePlanner(

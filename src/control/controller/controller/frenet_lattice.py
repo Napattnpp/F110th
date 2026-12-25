@@ -77,7 +77,7 @@ def _plan_lattice_numba(
     n_obs = obs_frenet.shape[0]
     a_lat_lim = max(2.0, mu_eff * 9.81)
 
-    horizons = np.array([3.0, 4.5, 6.5], dtype=np.float64)
+    horizons = np.array([1.6, 3.0, 5.2], dtype=np.float64)
     fracs = np.array([-0.95, -0.65, -0.35, 0.0, 0.35, 0.65, 0.95], dtype=np.float64)
 
     best_cost = 1e18
@@ -161,13 +161,16 @@ def _plan_lattice_numba(
                     o_static = obs_frenet[o, 4] > 0.5
                     os_t = os0 if o_static else ((os0 + ovs * t_m) % track_len)
                     ds_o = abs(_wrap_s_diff(s_m - os_t, track_len))
-                    long_thresh = orad + 0.36
-                    if ds_o < long_thresh:
-                        lat_gap = abs(d_m - od0) - (car_radius + orad)
-                        req_lat = 0.06 if o_static else 0.08
-                        if lat_gap < req_lat:
+                    long_rad = orad + 0.28
+                    lat_rad = car_radius + orad + 0.10
+                    if ds_o < long_rad:
+                        dd_o = abs(d_m - od0)
+                        # Elliptical body clearance avoids false corner-pruning on smooth S-curves
+                        norm_e = (ds_o / long_rad) ** 2 + (dd_o / lat_rad) ** 2
+                        if norm_e < 1.0:
                             ok = False
                             break
+                        lat_gap = dd_o - (car_radius + orad)
                         if lat_gap < min_obs_clr:
                             min_obs_clr = lat_gap
                 if not ok:
@@ -178,7 +181,7 @@ def _plan_lattice_numba(
                 x_m = wp_x[idx] - d_m * math.sin(wpsi)
                 y_m = wp_y[idx] + d_m * math.cos(wpsi)
                 kappa_m = wp_kappa[idx] + d_ddot
-                v_lat = math.sqrt((a_lat_lim * 0.90) / max(abs(kappa_m), 0.05))
+                v_lat = math.sqrt((a_lat_lim * 0.94) / max(abs(kappa_m), 0.05))
                 v_m = wp_v[idx]
                 if v_lat < v_m:
                     v_m = v_lat
@@ -222,13 +225,17 @@ def _plan_lattice_numba(
             mean_v /= float(M)
 
             min_clr = min_wall_clr if min_wall_clr < min_obs_clr else min_obs_clr
+            obs_clr_pen = (0.75 / max(min_obs_clr - 0.10 + 0.08, 0.06)) if min_obs_clr < 5.0 else 0.0
+            commit_bonus = -0.25 if (n_obs > 0 and abs(d_f) > 0.15) else 0.0
             cost = (
-                -2.0 * mean_v
-                + 1.8 * (d_f * d_f)
-                + 0.5 * (sum_d2 / float(M))
-                + 0.35 * (sum_dd2 / float(M))
-                + 0.45 / max(min_clr - wall_margin + 0.08, 0.06)
-                + 0.9 * abs(d_f - last_df)
+                -2.2 * mean_v
+                + 1.4 * (d_f * d_f)
+                + 0.45 * (sum_d2 / float(M))
+                + 0.30 * (sum_dd2 / float(M))
+                + 0.40 / max(min_clr - wall_margin + 0.08, 0.06)
+                + obs_clr_pen
+                + 0.85 * abs(d_f - last_df)
+                + commit_bonus
                 - 0.15 * L  # mildly prefer longer, smoother horizons when feasible
             )
 
@@ -286,12 +293,12 @@ class FrenetLatticePlanner:
         self,
         wheelbase: float = 0.33,
         max_steer_rate: float = 2.8,
-        mu_eff: float = 0.72,
+        mu_eff: float = 0.78,
         t_delay: float = 0.045,
         ctrl_dt: float = 0.025,
-        wall_margin: float = 0.24,
-        car_radius: float = 0.24,
-        max_speed: float = 6.5,
+        wall_margin: float = 0.20,
+        car_radius: float = 0.16,
+        max_speed: float = 7.2,
     ) -> None:
         self.wheelbase = float(wheelbase)
         self.max_steer_rate = float(max_steer_rate)
