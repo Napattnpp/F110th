@@ -87,6 +87,8 @@ def _cleanup_stray_ros_nodes() -> None:
         "gym_bridge",
         "state_machine",
         "controller_manager",
+        "lib/controller/controller",
+        "__node:=controller",
         "spline_planner",
         "frenet_odom_republisher",
         "detect",
