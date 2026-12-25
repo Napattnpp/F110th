@@ -162,8 +162,7 @@ def _plan_lattice_numba(
                     os_t = os0 if o_static else ((os0 + ovs * t_m) % track_len)
                     ds_o = abs(_wrap_s_diff(s_m - os_t, track_len))
                     long_rad = orad + 0.28
-                    req_lat_m = 0.12 if o_static else 0.10
-                    lat_rad = car_radius + orad + req_lat_m
+                    lat_rad = car_radius + orad + 0.10
                     if ds_o < long_rad:
                         dd_o = abs(d_m - od0)
                         # Elliptical body clearance avoids false corner-pruning on smooth S-curves
