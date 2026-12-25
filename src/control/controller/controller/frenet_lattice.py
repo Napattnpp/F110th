@@ -162,7 +162,8 @@ def _plan_lattice_numba(
                     os_t = os0 if o_static else ((os0 + ovs * t_m) % track_len)
                     ds_o = abs(_wrap_s_diff(s_m - os_t, track_len))
                     long_rad = orad + 0.28
-                    lat_rad = car_radius + orad + 0.10
+                    req_lat_m = 0.12 if o_static else 0.10
+                    lat_rad = car_radius + orad + req_lat_m
                     if ds_o < long_rad:
                         dd_o = abs(d_m - od0)
                         # Elliptical body clearance avoids false corner-pruning on smooth S-curves
@@ -176,13 +177,19 @@ def _plan_lattice_numba(
                 if not ok:
                     break
 
-                # Convert Frenet (s_m, d_m) -> Cartesian + curvature-limited speed
+                # Convert Frenet (s_m, d_m) -> Cartesian + curvature-split friction-circle speed
                 wpsi = wp_psi[idx]
                 x_m = wp_x[idx] - d_m * math.sin(wpsi)
                 y_m = wp_y[idx] + d_m * math.cos(wpsi)
                 kappa_m = wp_kappa[idx] + d_ddot
-                v_lat = math.sqrt((a_lat_lim * 0.94) / max(abs(kappa_m), 0.05))
+                abs_k = abs(kappa_m)
+                # Conservative corner grip (mu=0.66 for |kappa|>=0.20) prevents realistic low-mu wall clips
+                # while keeping full mu_eff straight/gentle-sweep pace and modest passing boost
+                mu_local = mu_eff if abs_k < 0.20 else (0.66 if mu_eff > 0.66 else mu_eff)
+                v_lat = math.sqrt((mu_local * 9.81 * 0.92) / max(abs_k, 0.05))
                 v_m = wp_v[idx]
+                if n_obs > 0 and abs(d_f) > 0.15 and abs_k < 0.22:
+                    v_m = v_m * 1.12
                 if v_lat < v_m:
                     v_m = v_lat
                 if max_speed < v_m:
