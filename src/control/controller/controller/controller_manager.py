@@ -354,7 +354,17 @@ class Controller(Node):
             except Exception:
                 pass
 
-        self.mppi_controller = MPPI_Controller(wheelbase=self.wheelbase)
+        mppi_t_delay = float(self.get_parameter('mppi_t_delay').value) if self.has_parameter('mppi_t_delay') else 0.045
+        mppi_mu_eff = float(self.get_parameter('mppi_mu_eff').value) if self.has_parameter('mppi_mu_eff') else 0.72
+        mppi_max_steer_rate = float(self.get_parameter('mppi_max_steer_rate').value) if self.has_parameter('mppi_max_steer_rate') else 2.8
+
+        self.mppi_controller = MPPI_Controller(
+            wheelbase=self.wheelbase,
+            max_steer_rate=mppi_max_steer_rate,
+            mu_eff=mppi_mu_eff,
+            t_delay=mppi_t_delay,
+            ctrl_dt=1.0 / float(self.rate),
+        )
         self.mppi_controller.warmup()
 
     def init_pp_controller(self):
