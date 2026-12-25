@@ -78,7 +78,7 @@ def _plan_lattice_numba(
     a_lat_lim = max(2.0, mu_eff * 9.81)
 
     horizons = np.array([1.6, 3.0, 5.2], dtype=np.float64)
-    fracs = np.array([-0.95, -0.65, -0.35, 0.0, 0.35, 0.65, 0.95], dtype=np.float64)
+    fracs = np.array([-0.95, -0.75, -0.50, -0.25, 0.0, 0.25, 0.50, 0.75, 0.95], dtype=np.float64)
 
     best_cost = 1e18
     best_df = 0.0
@@ -101,7 +101,7 @@ def _plan_lattice_numba(
         dl_end = max(0.0, wp_dl[end_idx] - wall_margin)
         dr_end = max(0.0, wp_dr[end_idx] - wall_margin)
 
-        for f_i in range(7):
+        for f_i in range(9):
             frac = fracs[f_i]
             if frac > 0.0:
                 d_f = frac * dl_end
@@ -182,9 +182,10 @@ def _plan_lattice_numba(
                 y_m = wp_y[idx] + d_m * math.cos(wpsi)
                 kappa_m = wp_kappa[idx] + d_ddot
                 abs_k = abs(kappa_m)
-                # Conservative corner grip (mu=0.66 for |kappa|>=0.20) prevents realistic low-mu wall clips
-                # while keeping full mu_eff straight/gentle-sweep pace and modest passing boost
-                mu_local = mu_eff if abs_k < 0.20 else (0.66 if mu_eff > 0.66 else mu_eff)
+                # Online mu_hat drives both straight and corner grip cleanly
+                mu_straight = min(0.88, mu_eff + 0.06)
+                mu_corner = min(mu_eff, 0.72)
+                mu_local = mu_straight if abs_k < 0.20 else mu_corner
                 v_lat = math.sqrt((mu_local * 9.81 * 0.92) / max(abs_k, 0.05))
                 v_m = wp_v[idx]
                 if n_obs > 0 and abs(d_f) > 0.15 and abs_k < 0.22:
@@ -299,7 +300,7 @@ class FrenetLatticePlanner:
         self,
         wheelbase: float = 0.33,
         max_steer_rate: float = 2.8,
-        mu_eff: float = 0.78,
+        mu_eff: float = 0.72,
         t_delay: float = 0.045,
         ctrl_dt: float = 0.025,
         wall_margin: float = 0.20,
@@ -309,6 +310,7 @@ class FrenetLatticePlanner:
         self.wheelbase = float(wheelbase)
         self.max_steer_rate = float(max_steer_rate)
         self.mu_eff = float(mu_eff)
+        self.mu_hat = float(np.clip(mu_eff, 0.45, 0.98))
         self.t_delay = max(0.0, float(t_delay))
         self.ctrl_dt = max(0.005, float(ctrl_dt))
         self.wall_margin = float(wall_margin)
@@ -338,6 +340,27 @@ class FrenetLatticePlanner:
             obs, self.mu_eff, 3.8, 4.0, self.wall_margin, self.car_radius, self.max_speed,
         )
         self._warmed_up = True
+
+    def update_friction_estimate(self, v_now: float, omega_meas: float) -> float:
+        """Online tire-road friction mu_hat observer (Wegrzynowski et al. 2024, SRC-237)."""
+        v_f = float(v_now or 0.0)
+        om_f = float(omega_meas or 0.0)
+        steer_delayed = self._cmd_hist[0][0] if self._cmd_hist else self._last_eff_steer
+        if v_f > 1.5 and abs(steer_delayed) > 0.07:
+            omega_kin = (v_f / self.wheelbase) * math.tan(steer_delayed)
+            if abs(omega_kin) > 0.35 and (om_f * omega_kin) > 0.0:
+                r_grip = min(1.15, max(0.35, abs(om_f) / abs(omega_kin)))
+                ay_meas = abs(v_f * om_f)
+                if r_grip < 0.88 and ay_meas > 1.5:
+                    # Understeer/tire saturation: drop mu_hat fast (asymmetric safety)
+                    mu_obs = min(0.95, max(0.45, (ay_meas / 9.81) / 0.92))
+                    self.mu_hat = 0.82 * self.mu_hat + 0.18 * mu_obs
+                elif r_grip >= 0.94 and ay_meas > (self.mu_hat * 9.81 * 0.72):
+                    # Clean high-g cornering with zero understeer: slowly raise mu_hat
+                    mu_obs = min(0.95, (ay_meas / 9.81) / 0.82)
+                    self.mu_hat = 0.98 * self.mu_hat + 0.02 * mu_obs
+        self.mu_hat = float(np.clip(self.mu_hat, 0.45, 0.98))
+        return self.mu_hat
 
     def record_command(self, steer_cmd: float, speed_cmd: float) -> None:
         """Record latest control command into the delay compensation FIFO."""
@@ -438,12 +461,13 @@ class FrenetLatticePlanner:
                 dyn_mask = obs_arr[:, 4] < 0.5
                 obs_arr[dyn_mask, 0] = (obs_arr[dyn_mask, 0] + obs_arr[dyn_mask, 2] * self.t_delay) % float(track_length)
 
+        a_brake = min(4.0, 0.78 * self.mu_hat * 9.81)
         eff_max_v = self.max_speed if speed_cap is None else min(self.max_speed, float(speed_cap))
         traj, chosen_df, feasible = _plan_lattice_numba(
             s0, d0, d0_dot, delayed_v, start_idx, self._last_df,
             wp_x, wp_y, wp_psi, wp_s, wp_v, wp_dl, wp_dr, wp_kappa,
             float(track_length), obs_arr,
-            self.mu_eff, 3.8, 4.0, self.wall_margin, self.car_radius, eff_max_v,
+            self.mu_hat, a_brake, 4.0, self.wall_margin, self.car_radius, eff_max_v,
         )
         self._last_df = float(chosen_df)
         return traj, delayed_pose, delayed_v, bool(feasible)
