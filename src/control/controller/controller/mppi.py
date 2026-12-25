@@ -169,7 +169,7 @@ def _mppi_rollout_numba(
                 oy = obs_traj[o, t, 1]
                 obs_r = obs_traj[o, t, 2]
                 dist = math.hypot(x - ox, y - oy)
-                safe_d = car_radius + obs_r + 0.14
+                safe_d = car_radius + obs_r + 0.20
                 h_obs = dist - safe_d
                 if h_obs < min_h_obs:
                     min_h_obs = h_obs
@@ -195,7 +195,7 @@ class MPPI_Controller:
         self,
         wheelbase: float = 0.33,
         max_steer: float = 0.40,
-        min_speed: float = 0.5,
+        min_speed: float = 0.0,
         max_speed: float = 6.5,
         num_samples: int = 256,
         horizon: int = 20,
@@ -263,6 +263,8 @@ class MPPI_Controller:
         speed_now: float,
         global_wpnts: np.ndarray,
         obstacles: Optional[np.ndarray] = None,
+        speed_scale: float = 1.0,
+        speed_cap: Optional[float] = None,
     ) -> Tuple[float, float, int]:
         """Compute (speed_cmd, steer_cmd, nearest_idx) at 40 Hz."""
         if global_wpnts is None or len(global_wpnts) == 0 or pose is None:
@@ -284,9 +286,14 @@ class MPPI_Controller:
         wp_y = global_wpnts[:, 1]
         wp_psi = global_wpnts[:, 2]
         wp_v = global_wpnts[:, 3]
+        if speed_scale != 1.0 or speed_cap is not None:
+            wp_v = wp_v * float(speed_scale)
+            if speed_cap is not None:
+                wp_v = np.minimum(wp_v, float(speed_cap))
         wp_dl = global_wpnts[:, 4]
         wp_dr = global_wpnts[:, 5]
         wp_kappa = global_wpnts[:, 6]
+        eff_max_speed = self.max_speed if speed_cap is None else min(self.max_speed, float(speed_cap))
 
         d2 = (wp_x - x0) ** 2 + (wp_y - y0) ** 2
         start_idx = int(np.argmin(d2))
@@ -330,7 +337,7 @@ class MPPI_Controller:
             wp_x, wp_y, wp_psi, wp_v, wp_dl, wp_dr, wp_kappa,
             start_idx, obs_traj,
             self.dt, self.wheelbase, self.max_steer,
-            self.min_speed, self.max_speed, self.car_radius,
+            self.min_speed, eff_max_speed, self.car_radius,
         )
 
         # Adaptive temperature: keep top ~25% of rollouts contributing smoothly (no winner-take-all chatter)
@@ -347,7 +354,7 @@ class MPPI_Controller:
         du = np.tensordot(weights, eps, axes=(0, 0))
         self.u_nom += du
         self.u_nom[:, 0] = np.clip(self.u_nom[:, 0], -self.max_steer, self.max_steer)
-        self.u_nom[:, 1] = np.clip(self.u_nom[:, 1], self.min_speed, self.max_speed)
+        self.u_nom[:, 1] = np.clip(self.u_nom[:, 1], self.min_speed, eff_max_speed)
 
         steer_cmd = float(self.u_nom[0, 0])
         speed_cmd = float(self.u_nom[0, 1])

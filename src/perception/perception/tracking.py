@@ -133,6 +133,8 @@ class Opponent_state:
         if self.useTargetVel:
             self.dynamic_kf.predict(u=[0,Opponent_state.P_vs*(self.target_velocity()-self.dynamic_kf.x[1]),
                                     -Opponent_state.P_d*self.dynamic_kf.x[2],-Opponent_state.P_vd*self.dynamic_kf.x[3]])
+            # Clamp covariance growth during unmeasured target-velocity coasting
+            np.clip(self.dynamic_kf.P, -5.0, 5.0, out=self.dynamic_kf.P)
         else:
             self.dynamic_kf.predict(u=[0, 0,
                                    -Opponent_state.P_d*self.dynamic_kf.x[2],-Opponent_state.P_vd*self.dynamic_kf.x[3]])
@@ -165,23 +167,15 @@ class Opponent_state:
         )
         self.dynamic_kf.x[0] = normalize_s(self.dynamic_kf.x[0],Opponent_state.track_length)
 
-        self.vs_list.append(self.dynamic_kf.x[1])
-        if(len(self.vs_list) > 20):
+        self.vs_list.append(float(self.dynamic_kf.x[1]))
+        if len(self.vs_list) > 10:
             self.vs_list = self.vs_list[-10:]
-
-        self.avg_vs = 0
-        for v in self.vs_list:
-            self.avg_vs += v
-        self.avg_vs /= len(self.vs_list)
+        self.avg_vs = float(np.mean(self.vs_list))
 
         self.vs_filt[0] = self.dynamic_kf.x[1]
-        self.vs_filt[1:] = self.vs_filt[:-1]  
+        self.vs_filt[1:] = self.vs_filt[:-1]
         self.vd_filt[0] = self.dynamic_kf.x[3]
         self.vd_filt[1:] = self.vd_filt[:-1]
-
-        if(len(self.vs_list) >=10):
-            self.vs_list.pop(0)
-        self.vs_list.append(self.dynamic_kf.x[1])
 
 # ---------------------------------------------------------------- 
 # create a class to define what are the properties of an obstacle
@@ -219,24 +213,15 @@ class ObstacleSD:
         if (self.nb_meas == 0):
             self.mean = [self.measurments_s[-1],self.measurments_d[-1]]
         else:
-            # ------------------------------------------------------------------------------------
-            # since we know the number of measurments and the previous mean, to not loop 
-            # through all the data the current mean is just a weighted sum between the 
-            # previous mean weighted by the number of measurments and the new measurment 
-            # ------------------------------------------------------------------------------------
-            
-            self.mean[1] = (self.mean[1]*self.nb_meas+self.measurments_d[-1])/(self.nb_meas+1)
-
-            # ------------------------------------------------------------------------------------
-            # to account for the wrapping in the process we can transform the s measurments into
-            # angles ranging from 0 to 2 pi and do the weighted sum over unitary vectors with those 
-            # angles and then convert the resulting angle back to an s measurment 
-            # ------------------------------------------------------------------------------------
+            # Sliding-window effective sample weight (capped at 25) so static obstacle
+            # estimates stay responsive across 15+ laps and slight AMCL drift instead of freezing.
+            eff_n = min(self.nb_meas, 25)
+            self.mean[1] = (self.mean[1]*eff_n+self.measurments_d[-1])/(eff_n+1)
 
             previous_mean_rad = self.mean[0]*2*math.pi/track_length
             current_meas_rad = self.measurments_s[-1]*2*math.pi/track_length
-            cos_mean_angle = (math.cos(previous_mean_rad)*self.nb_meas+math.cos(current_meas_rad))/(self.nb_meas+1)
-            sin_mean_angle = (math.sin(previous_mean_rad)*self.nb_meas+math.sin(current_meas_rad))/(self.nb_meas+1)
+            cos_mean_angle = (math.cos(previous_mean_rad)*eff_n+math.cos(current_meas_rad))/(eff_n+1)
+            sin_mean_angle = (math.sin(previous_mean_rad)*eff_n+math.sin(current_meas_rad))/(eff_n+1)
             mean_angle = math.atan2(sin_mean_angle,cos_mean_angle)
             mean_s = mean_angle*track_length/2/math.pi
             self.mean[0] = mean_s if mean_s>=0 else mean_s+track_length
@@ -263,6 +248,9 @@ class ObstacleSD:
             elif (std_s > ObstacleSD.max_std or std_d > ObstacleSD.max_std):
                 self.static_count = 0
             self.total_count = self.total_count +1
+            if self.total_count > 40:
+                self.static_count *= 0.5
+                self.total_count *= 0.5
             self.staticFlag = self.static_count/self.total_count >= 0.5
         else:
             self.staticFlag = None

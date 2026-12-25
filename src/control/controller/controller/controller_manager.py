@@ -1,4 +1,5 @@
 import os
+import json
 import math
 import yaml
 import rclpy
@@ -122,6 +123,9 @@ class Controller(Node):
         self.opponent = None
         self.global_wpnts_mppi = None
         self.mppi_obstacles = np.empty((0, 5), dtype=np.float64)
+        self.qual_speed_scale = 1.0
+        self._last_recovery_exit_sec = None
+        self._prev_state = "GB_TRACK"
         self.waypoint_array_in_map = None
         self.speed_now = None
         self.position_in_map = None
@@ -160,6 +164,7 @@ class Controller(Node):
         # Subscribers
         #self.create_subscription(Config, '/l1_param_tuner/parameter_updates',self.l1_params_cb) #l1 param tuning/updating
         self.create_subscription(String,'/state',  self.state_cb, 10)
+        self.create_subscription(String,'/qualifying/info', self.qual_info_cb, 10)
         self.create_subscription(WpntArray,'/global_waypoints',  self.track_length_cb, 10)
         self.create_subscription(ObstacleArray,'/perception/obstacles',  self.obstacle_cb, 10)
         self.create_subscription(WpntArray,'/local_waypoints', self.local_waypoint_cb, 10) # waypoints (x, y, v, norm trackbound, s, kappa)
@@ -596,14 +601,33 @@ class Controller(Node):
         pass
 
     def state_cb(self, data):
-        self.state = data.data
+        new_state = data.data
+        if self._prev_state in ("RECOVERY_STUCK", "RECOVERY_REVERSE", "RECOVERY_ALIGN") and new_state not in ("RECOVERY_STUCK", "RECOVERY_REVERSE", "RECOVERY_ALIGN"):
+            self._last_recovery_exit_sec = self.get_clock().now().nanoseconds * 1e-9
+        self._prev_state = new_state
+        self.state = new_state
+
+    def qual_info_cb(self, data: String):
+        try:
+            info = json.loads(data.data)
+            if "speed_scale" in info:
+                self.qual_speed_scale = max(0.1, min(1.0, float(info["speed_scale"])))
+        except Exception:
+            pass
 
     def mppi_cycle(self):
+        speed_cap = None
+        if self._last_recovery_exit_sec is not None:
+            dt_rec = self.get_clock().now().nanoseconds * 1e-9 - self._last_recovery_exit_sec
+            if 0.0 <= dt_rec < 1.5:
+                speed_cap = 2.2
         speed, steering_angle, idx_nearest = self.mppi_controller.main_loop(
             self.position_in_map,
             self.speed_now,
             self.global_wpnts_mppi,
             self.mppi_obstacles,
+            speed_scale=self.qual_speed_scale,
+            speed_cap=speed_cap,
         )
         self.visualize_steering(steering_angle)
         self.l1_pub.publish(Point(x=float(idx_nearest), y=0.0))

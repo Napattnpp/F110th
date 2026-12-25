@@ -96,22 +96,32 @@ def recovery_transition(state_machine: StateMachine) -> StateType:
         heading_ok = state_machine._check_heading_aligned
         front_safe = front_clear >= getattr(p, 'recovery_front_safe_dist', 0.50)
 
-        # If front remains trapped or still facing wrong way after 2.5s, re-engage reverse
-        if substate_elapsed >= 2.0 and front_clear < 0.40:
-            state_machine.get_logger().warn(f"[RECOVERY] Front still obstructed ({front_clear:.2f}m < 0.40m). Re-engaging REVERSE.")
+        # If front remains trapped (<0.55m) or still facing wrong way, re-engage reverse
+        if substate_elapsed >= 2.0 and front_clear < 0.55:
+            state_machine.get_logger().warn(f"[RECOVERY] Front still obstructed ({front_clear:.2f}m < 0.55m). Re-engaging REVERSE.")
+            state_machine._evaluate_recovery_steer_dir()
             state_machine.recovery_substate_start = now_sec
             return StateType.RECOVERY_REVERSE
         if substate_elapsed >= 2.5 and not heading_ok:
             state_machine.get_logger().warn("[RECOVERY] Heading still misaligned/reversed after 2.5s. Re-engaging REVERSE.")
+            state_machine._evaluate_recovery_steer_dir()
             state_machine.recovery_substate_start = now_sec
             return StateType.RECOVERY_REVERSE
 
-        if substate_elapsed >= p.recovery_align_time and heading_ok and (front_safe or substate_elapsed >= 3.0):
+        # Never blindly exit RECOVERY_ALIGN into a wall/obstacle (require front_clear >= 0.55m)
+        if substate_elapsed >= p.recovery_align_time and heading_ok and front_clear >= 0.55 and (front_safe or substate_elapsed >= 3.0):
             # Localization Health Gate: verify particle filter covariance has converged
             if state_machine._check_localization_healthy:
                 state_machine.get_logger().info("[RECOVERY] Recovery sequence complete, front clear and vehicle aligned! Resuming NORMAL_RACING.")
+                now_ros = state_machine.get_clock().now()
                 state_machine.top_level_mode = TopLevelMode.NORMAL_RACING
                 state_machine.stuck_counter = 0
+                # Clear stale pre-crash overtake/alongside state and enforce post-recovery stabilization window
+                state_machine.last_valid_avoidance_wpnts = None
+                state_machine.last_alongside_obs = None
+                state_machine.last_ot_exit_time = now_ros
+                state_machine.last_recovery_exit_time = now_ros
+                state_machine.splini_ttl_counter = 0
                 return StateType.GB_TRACK
             else:
                 state_machine.get_logger().warn(

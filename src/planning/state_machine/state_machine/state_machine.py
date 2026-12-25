@@ -156,6 +156,7 @@ class StateMachine(Node):
         self.state_start_time = self.get_clock().now()
         self.state_dwell_time = 0.0
         self.last_ot_exit_time = None
+        self.last_recovery_exit_time = None
         self.local_waypoints = WpntArray()
         self.first_visualization = True
         self.x_viz = 0
@@ -695,10 +696,16 @@ class StateMachine(Node):
         """Evaluates whether all dynamic and sector racecraft conditions are met
         to safely launch an overtake from TRAILING mode.
         """
-        # 0. Overtake Cooldown: enforce settling in TRAILING before re-attacking moving opponents
-        # Prevents high-frequency chattering and perpetual offline dwelling.
-        # Static obstacles (stationary barriers) bypass cooldown to enable instant continuous evasion.
+        # 0. Post-Recovery & Overtake Cooldown:
+        # After exiting RECOVERY, hold off OVERTAKE for 1.5s so ego stabilizes on the track
+        # instead of immediately launching a 3.5 m/s overtake into the wall/obstacle.
         now = self.get_clock().now()
+        if getattr(self, 'last_recovery_exit_time', None) is not None:
+            if (now - self.last_recovery_exit_time).nanoseconds * 1e-9 < 1.5:
+                return False
+
+        # Enforce settling in TRAILING before re-attacking moving opponents.
+        # Static obstacles (stationary barriers) bypass cooldown to enable instant continuous evasion.
         is_any_obs_static = any(
             (getattr(o, 'is_static', False) or (getattr(o, 'vs', 0.0) < 0.5))
             for o in (self.obstacles or [])
@@ -1005,6 +1012,35 @@ class StateMachine(Node):
             num_lead = (avoid_start_idx - cur_idx) % self.num_glb_wpnts
             lead_pts = [self.glb_wpnts[(cur_idx + i) % self.num_glb_wpnts] for i in range(num_lead)]
 
+        # Backward Euler braking pass across lead_pts -> ahead_avoid seam (a_brake = 3.5 m/s^2)
+        # so ego decelerates smoothly BEFORE reaching the avoidance spline entry instead of arriving at 6.8 m/s.
+        if lead_pts and ahead_avoid:
+            ds = max(0.05, float(getattr(self, 'waypoints_dist', 0.1) or 0.1))
+            a_brake = 3.5
+            v_next = float(ahead_avoid[0].vx_mps)
+            braked_lead = list(lead_pts)
+            for i in range(len(braked_lead) - 1, -1, -1):
+                w = braked_lead[i]
+                v_max_brake = float(np.sqrt(max(0.0, v_next * v_next + 2.0 * a_brake * ds)))
+                if w.vx_mps > v_max_brake:
+                    nw = Wpnt()
+                    nw.id = w.id
+                    nw.s_m = w.s_m
+                    nw.d_m = w.d_m
+                    nw.x_m = w.x_m
+                    nw.y_m = w.y_m
+                    nw.d_right = w.d_right
+                    nw.d_left = w.d_left
+                    nw.psi_rad = w.psi_rad
+                    nw.kappa_radpm = w.kappa_radpm
+                    nw.vx_mps = v_max_brake
+                    nw.ax_mps2 = -a_brake
+                    braked_lead[i] = nw
+                    v_next = v_max_brake
+                else:
+                    v_next = float(w.vx_mps)
+            lead_pts = braked_lead
+
         combined = lead_pts + ahead_avoid
         combined = combined[:self.params.n_loc_wpnts]
 
@@ -1174,14 +1210,20 @@ class StateMachine(Node):
         loc_wpnts.header.stamp = self.get_clock().now().to_msg()
         loc_wpnts.header.frame_id = "map"
 
-        # Apply speed scaling during qualifying buffer laps or OVERTAKE mode
+        # Apply speed scaling during qualifying buffer laps, OVERTAKE mode, or post-recovery ramp
         active_scale = 1.0
         if self.params.mode == 'qualifying' and self.qual_speed_scale != 1.0:
             active_scale *= self.qual_speed_scale
         if self.state == StateType.OVERTAKE and hasattr(self.params, 'overtake_speed_scale') and self.params.overtake_speed_scale != 1.0:
             active_scale *= self.params.overtake_speed_scale
 
-        if active_scale != 1.0:
+        recovery_speed_cap = None
+        if getattr(self, 'last_recovery_exit_time', None) is not None:
+            dt_rec = (self.get_clock().now() - self.last_recovery_exit_time).nanoseconds * 1e-9
+            if 0.0 <= dt_rec < 1.5:
+                recovery_speed_cap = 2.2
+
+        if active_scale != 1.0 or recovery_speed_cap is not None:
             from f110_msgs.msg import Wpnt
             scaled_wpnts = []
             for wpnt in loc_wpnts.wpnts:
@@ -1195,7 +1237,10 @@ class StateMachine(Node):
                 new_wpnt.d_left = wpnt.d_left
                 new_wpnt.psi_rad = wpnt.psi_rad
                 new_wpnt.kappa_radpm = wpnt.kappa_radpm
-                new_wpnt.vx_mps = wpnt.vx_mps * active_scale
+                v_scaled = wpnt.vx_mps * active_scale
+                if recovery_speed_cap is not None:
+                    v_scaled = min(v_scaled, recovery_speed_cap)
+                new_wpnt.vx_mps = float(v_scaled)
                 new_wpnt.ax_mps2 = wpnt.ax_mps2
                 scaled_wpnts.append(new_wpnt)
             loc_wpnts.wpnts = scaled_wpnts
