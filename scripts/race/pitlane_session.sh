@@ -43,7 +43,20 @@ elif [ "${SIM_MODE}" = "true" ]; then
 else
     REALISTIC_MODE="false"
 fi
-SIM_MU="${11:-0.70}"
+SIM_MU="${11:-}"
+SIM_PRESET_INPUT="${12:-}"
+if [ -n "${SIM_PRESET_INPUT}" ]; then
+    SIM_PRESET=$(echo "${SIM_PRESET_INPUT}" | tr '[:upper:]' '[:lower:]')
+else
+    SIM_PRESET="medium"
+fi
+case "${SIM_PRESET}" in
+    slippery|medium|grippy) ;;
+    *)
+        echo "[!] Error: Invalid PRESET '${SIM_PRESET_INPUT}'. Expected SLIPPERY, MEDIUM, or GRIPPY." >&2
+        exit 1
+        ;;
+esac
 case "$(echo "$RACE_MODE_INPUT" | tr '[:upper:]' '[:lower:]')" in
     qual|qualifying) RACE_LAUNCH="qualifying_launch.py" ;;
     tt|timetrials|time_trials) RACE_LAUNCH="timetrials_launch.py" ;;
@@ -101,16 +114,26 @@ tmux split-window -v -t "${SESSION_NAME}:1.3" -c "${REPO_ROOT}"
 
 # Pre-populate Pane 1 (Top-Left): Base Bringup
 if [ "${SIM_MODE}" = "true" ]; then
-    tmux send-keys -t "${SESSION_NAME}:1.1" "# 1. Base Bringup (Sensors, Localization, ${TRAJ_TYPE}, oracle=${ORACLE_MODE}, realistic=${REALISTIC_MODE}, mu=${SIM_MU})" C-m
+    BASE_COMMENT="# 1. Base Bringup (Sensors, Localization, ${TRAJ_TYPE}, oracle=${ORACLE_MODE}, realistic=${REALISTIC_MODE}"
     BASE_CMD="ros2 launch race_bringup base_launch.py sim:=true map_name:=${MAP_NAME} trajectory_type:=${TRAJ_TYPE} num_agent:=${NUM_AGENT} oracle:=${ORACLE_MODE}"
     [ -n "${OPP_TRAJ}" ] && BASE_CMD="${BASE_CMD} opp_traj_type:=${OPP_TRAJ}"
     [ -n "${OPP_SPEED}" ] && BASE_CMD="${BASE_CMD} opp_speed_scale:=${OPP_SPEED}"
     if [ "${REALISTIC_MODE}" = "true" ]; then
-        BASE_CMD="${BASE_CMD} realistic:=true"
-        [ -n "${SIM_MU}" ] && BASE_CMD="${BASE_CMD} sim_mu:=${SIM_MU}"
+        BASE_COMMENT="${BASE_COMMENT}, preset=${SIM_PRESET}"
+        BASE_CMD="${BASE_CMD} realistic:=true sim_preset:=${SIM_PRESET}"
+        if [ -n "${SIM_MU}" ]; then
+            BASE_COMMENT="${BASE_COMMENT}, mu=${SIM_MU}"
+            BASE_CMD="${BASE_CMD} sim_mu:=${SIM_MU}"
+        fi
     else
         BASE_CMD="${BASE_CMD} realistic:=false"
+        if [ -n "${SIM_MU}" ]; then
+            BASE_COMMENT="${BASE_COMMENT}, mu=${SIM_MU}"
+            BASE_CMD="${BASE_CMD} sim_mu:=${SIM_MU}"
+        fi
     fi
+    BASE_COMMENT="${BASE_COMMENT})"
+    tmux send-keys -t "${SESSION_NAME}:1.1" "${BASE_COMMENT}" C-m
     tmux send-keys -t "${SESSION_NAME}:1.1" "${BASE_CMD}"
 else
     tmux send-keys -t "${SESSION_NAME}:1.1" "# 1. Base Bringup (Sensors, Localization, ${TRAJ_TYPE}, oracle=${ORACLE_MODE})" C-m

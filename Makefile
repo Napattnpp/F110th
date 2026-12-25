@@ -200,11 +200,11 @@ finish_map: ## Save SLAM map and organize into 4-subfolder assets: make finish_m
 	fi
 
 ##@ 🏎️ Race Operations & Telemetry
-pitlane: ## Launch interactive 4-pane trackside tmux pitlane dashboard: make pitlane [MAP=ifac_roboracer] [SIM=false|true] [TRAJ=iqp|sp|centerline] [OPP=false|true] [ORACLE=false|true] [MODE=h2h|qual|tt] [CTRL=LATTICE|MPPI|MAP|PP] [REALISTIC=true|false] [MU=0.70]
+pitlane: ## Launch interactive 4-pane trackside tmux pitlane dashboard: make pitlane [MAP=ifac_roboracer] [SIM=false|true] [TRAJ=iqp|sp|centerline] [OPP=false|true] [ORACLE=false|true] [MODE=h2h|qual|tt] [CTRL=LATTICE|MPPI|MAP|PP] [REALISTIC=true|false] [PRESET=SLIPPERY|MEDIUM|GRIPPY] [MU=0.60]
 	@if [ -f /.dockerenv ] || [ "$$(uname -s)" = "Linux" ]; then \
-		bash scripts/race/pitlane_session.sh "$(or $(MAP),ifac_roboracer)" "$(SIM)" "$(OPP)" "$(OPP_TRAJ)" "$(OPP_SPEED)" "$(TRAJ)" "$(ORACLE)" "$(MODE)" "$(CTRL)" "$(REALISTIC)" "$(MU)"; \
+		bash scripts/race/pitlane_session.sh "$(or $(MAP),ifac_roboracer)" "$(SIM)" "$(OPP)" "$(OPP_TRAJ)" "$(OPP_SPEED)" "$(TRAJ)" "$(ORACLE)" "$(MODE)" "$(CTRL)" "$(REALISTIC)" "$(MU)" "$(PRESET)"; \
 	else \
-		docker compose exec -e CYCLONEDDS_URI="file:///etc/cyclonedds.xml" -it -u $(USER) $(SERVICE) bash scripts/race/pitlane_session.sh "$(or $(MAP),ifac_roboracer)" "$(SIM)" "$(OPP)" "$(OPP_TRAJ)" "$(OPP_SPEED)" "$(TRAJ)" "$(ORACLE)" "$(MODE)" "$(CTRL)" "$(REALISTIC)" "$(MU)"; \
+		docker compose exec -e CYCLONEDDS_URI="file:///etc/cyclonedds.xml" -it -u $(USER) $(SERVICE) bash scripts/race/pitlane_session.sh "$(or $(MAP),ifac_roboracer)" "$(SIM)" "$(OPP)" "$(OPP_TRAJ)" "$(OPP_SPEED)" "$(TRAJ)" "$(ORACLE)" "$(MODE)" "$(CTRL)" "$(REALISTIC)" "$(MU)" "$(PRESET)"; \
 	fi
 
 profile: ## View or switch active racecar profile: make profile [CAR=ORIN1|SIM]

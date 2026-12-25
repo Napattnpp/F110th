@@ -82,6 +82,11 @@ def generate_launch_description():
         default_value='false',
         description='Enable ORIN1-calibrated realistic Sim2Real profile (delay, slew, LiDAR noise/dropout, AMCL jitter, friction)'
     )
+    sim_preset_arg = DeclareLaunchArgument(
+        'sim_preset',
+        default_value='medium',
+        description='Named Sim2Real digital-twin preset when realistic:=true: slippery | medium | grippy (case-insensitive)'
+    )
     sim_seed_arg = DeclareLaunchArgument(
         'sim_seed',
         default_value='',
@@ -90,7 +95,7 @@ def generate_launch_description():
     sim_mu_arg = DeclareLaunchArgument(
         'sim_mu',
         default_value='',
-        description='Optional tire friction coefficient override (e.g. 0.55 slick to 0.90 high grip; default 0.70 when realistic:=true)'
+        description='Optional tire friction coefficient override (overrides preset mu; default medium=0.72 when realistic:=true)'
     )
     opp_avoid_obstacles_arg = DeclareLaunchArgument(
         'opp_avoid_obstacles',
@@ -151,6 +156,7 @@ def generate_launch_description():
                     'opp_start_s': LaunchConfiguration('opp_start_s'),
                     'oracle': LaunchConfiguration('oracle'),
                     'realistic': LaunchConfiguration('realistic'),
+                    'sim_preset': LaunchConfiguration('sim_preset'),
                     'sim_seed': LaunchConfiguration('sim_seed'),
                     'sim_mu': LaunchConfiguration('sim_mu'),
                 }.items()
@@ -314,6 +320,7 @@ def generate_launch_description():
         opp_start_s_arg,
         oracle_arg,
         realistic_arg,
+        sim_preset_arg,
         sim_seed_arg,
         sim_mu_arg,
         opp_avoid_obstacles_arg,

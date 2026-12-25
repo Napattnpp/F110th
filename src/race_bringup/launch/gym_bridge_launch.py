@@ -108,6 +108,7 @@ def launch_setup(context, *args, **kwargs):
     oracle_mode = oracle_arg_val in ('true', '1')
     realistic_arg_val = LaunchConfiguration('realistic').perform(context).strip().lower()
     realistic_sim = realistic_arg_val in ('true', '1')
+    sim_preset_str = LaunchConfiguration('sim_preset').perform(context).strip().lower()
     sim_seed_str = LaunchConfiguration('sim_seed').perform(context).strip()
     sim_mu_str = LaunchConfiguration('sim_mu').perform(context).strip()
     teleop = bridge_params['kb_teleop']
@@ -199,8 +200,9 @@ def launch_setup(context, *args, **kwargs):
         'stheta1': stheta1,
     }
     if realistic_sim:
-        # Override SIM/sim.yaml's ideal lidar_noise_std (0.01) with ORIN1 realistic default
-        bridge_overrides['lidar_noise_std'] = 0.015
+        bridge_overrides['sim_preset'] = sim_preset_str if sim_preset_str else 'medium'
+        # Clear SIM/sim.yaml's ideal lidar_noise_std (0.01) so gym_bridge resolves it from sim_preset
+        bridge_overrides['lidar_noise_std'] = -1.0
     if sim_seed_str:
         bridge_overrides['sim_seed'] = int(sim_seed_str)
     if sim_mu_str:
@@ -484,6 +486,11 @@ def generate_launch_description():
             description='Enable ORIN1-calibrated realistic Sim2Real profile (delay, slew, LiDAR noise/dropout, AMCL jitter, friction)'
         ),
         DeclareLaunchArgument(
+            'sim_preset',
+            default_value='medium',
+            description='Named Sim2Real digital-twin preset when realistic:=true: slippery | medium | grippy (case-insensitive)'
+        ),
+        DeclareLaunchArgument(
             'sim_seed',
             default_value='',
             description='Optional RNG seed override for deterministic or domain-randomized simulation'
@@ -491,7 +498,7 @@ def generate_launch_description():
         DeclareLaunchArgument(
             'sim_mu',
             default_value='',
-            description='Optional tire friction coefficient override (e.g. 0.55 slick to 0.90 high grip; default 0.70 when realistic:=true)'
+            description='Optional tire friction coefficient override (overrides preset mu; default medium=0.72 when realistic:=true)'
         ),
         DeclareLaunchArgument(
             'opp_avoid_obstacles',

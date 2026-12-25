@@ -84,6 +84,44 @@ from f1tenth_gym.envs.observation import ObservationType
 from f1tenth_gym.envs.reset import ResetStrategy
 from f1tenth_gym.envs.track import Track, Raceline
 
+SIM_REALISTIC_PRESETS = {
+    'slippery': {
+        'mu': 0.55,
+        'drive_delay_ms': 55.0,
+        'steer_slew_rate': 2.5,
+        'lidar_noise_std': 0.020,
+        'lidar_dropout_prob': 0.03,
+        'odom_pos_noise_std': 0.030,
+        'odom_yaw_noise_std': 0.018,
+    },
+    'medium': {
+        'mu': 0.72,
+        'drive_delay_ms': 40.0,
+        'steer_slew_rate': 2.8,
+        'lidar_noise_std': 0.015,
+        'lidar_dropout_prob': 0.02,
+        'odom_pos_noise_std': 0.025,
+        'odom_yaw_noise_std': 0.015,
+    },
+    'grippy': {
+        'mu': 0.90,
+        'drive_delay_ms': 30.0,
+        'steer_slew_rate': 3.1,
+        'lidar_noise_std': 0.012,
+        'lidar_dropout_prob': 0.01,
+        'odom_pos_noise_std': 0.018,
+        'odom_yaw_noise_std': 0.012,
+    },
+}
+
+
+def _resolve_sim_preset(preset_name: str) -> tuple[str, dict]:
+    key = str(preset_name).strip().lower() or 'medium'
+    if key not in SIM_REALISTIC_PRESETS:
+        valid = ', '.join(SIM_REALISTIC_PRESETS.keys())
+        raise ValueError(f"Unknown sim_preset '{preset_name}'. Expected one of: {valid}")
+    return key, SIM_REALISTIC_PRESETS[key]
+
 
 def _resolve_yaml_path(base_path: pathlib.Path) -> pathlib.Path:
     if base_path.suffix in (".yaml", ".yml"):
@@ -204,6 +242,7 @@ class GymBridge(Node):
         self.declare_parameter('sim_map_name', '')
         self.declare_parameter('oracle_mode', False)
         self.declare_parameter('realistic_sim', False)
+        self.declare_parameter('sim_preset', 'medium')
         self.declare_parameter('sim_seed', 12345)
         self.declare_parameter('sim_mu', -1.0)
         self.declare_parameter('drive_delay_ms', -1.0)
@@ -250,11 +289,19 @@ class GymBridge(Node):
         self.sim_seed = sim_seed
         self.realistic_rng = np.random.default_rng(sim_seed + 1000)
 
+        if self.realistic_sim:
+            self.sim_preset, preset_cfg = _resolve_sim_preset(
+                self.get_parameter('sim_preset').value
+            )
+        else:
+            self.sim_preset = 'ideal'
+            preset_cfg = None
+
         sim_mu_param = float(self.get_parameter('sim_mu').value)
         if sim_mu_param > 0.0:
             effective_mu = sim_mu_param
-        elif self.realistic_sim:
-            effective_mu = 0.70
+        elif preset_cfg is not None:
+            effective_mu = float(preset_cfg['mu'])
         else:
             effective_mu = float(self.vehicle_params.mu)
         if not math.isclose(effective_mu, float(self.vehicle_params.mu), rel_tol=1e-9, abs_tol=1e-9):
@@ -264,20 +311,20 @@ class GymBridge(Node):
         self.drive_delay_ms = (
             drive_delay_param
             if drive_delay_param >= 0.0
-            else (40.0 if self.realistic_sim else 0.0)
+            else (float(preset_cfg['drive_delay_ms']) if preset_cfg is not None else 0.0)
         )
         steer_slew_param = float(self.get_parameter('steer_slew_rate').value)
         self.steer_slew_rate = (
             steer_slew_param
             if steer_slew_param >= 0.0
-            else (2.8 if self.realistic_sim else 0.0)
+            else (float(preset_cfg['steer_slew_rate']) if preset_cfg is not None else 0.0)
         )
         lidar_dropout_param = float(self.get_parameter('lidar_dropout_prob').value)
         self.lidar_dropout_prob = float(
             np.clip(
                 lidar_dropout_param
                 if lidar_dropout_param >= 0.0
-                else (0.02 if self.realistic_sim else 0.0),
+                else (float(preset_cfg['lidar_dropout_prob']) if preset_cfg is not None else 0.0),
                 0.0,
                 1.0,
             )
@@ -286,13 +333,13 @@ class GymBridge(Node):
         self.odom_pos_noise_std = (
             odom_pos_param
             if odom_pos_param >= 0.0
-            else (0.025 if self.realistic_sim else 0.0)
+            else (float(preset_cfg['odom_pos_noise_std']) if preset_cfg is not None else 0.0)
         )
         odom_yaw_param = float(self.get_parameter('odom_yaw_noise_std').value)
         self.odom_yaw_noise_std = (
             odom_yaw_param
             if odom_yaw_param >= 0.0
-            else (0.015 if self.realistic_sim else 0.0)
+            else (float(preset_cfg['odom_yaw_noise_std']) if preset_cfg is not None else 0.0)
         )
         self.odom_noise_tau_s = max(1e-3, float(self.get_parameter('odom_noise_tau_s').value))
 
@@ -338,7 +385,7 @@ class GymBridge(Node):
         lidar_noise_std = (
             lidar_noise_param
             if lidar_noise_param >= 0.0
-            else (0.015 if self.realistic_sim else 0.01)
+            else (float(preset_cfg['lidar_noise_std']) if preset_cfg is not None else 0.01)
         )
         lidar_base_link_to_lidar_tf = self.get_parameter(
             'lidar_base_link_to_lidar_tf'
@@ -413,9 +460,10 @@ class GymBridge(Node):
 
         if self.realistic_sim or sim_mu_param > 0.0 or self.drive_delay_ms > 0.0 or self.lidar_dropout_prob > 0.0:
             self.get_logger().info(
-                f"Sim2Real profile active: realistic={self.realistic_sim}, seed={sim_seed}, "
-                f"mu={self.vehicle_params.mu:.3f}, drive_delay_ms={self.drive_delay_ms:.1f} "
-                f"({self.drive_delay_steps} steps), steer_slew_rate={self.steer_slew_rate:.2f} rad/s, "
+                f"Sim2Real profile active: realistic={self.realistic_sim}, preset={self.sim_preset}, "
+                f"seed={sim_seed}, mu={self.vehicle_params.mu:.3f}, "
+                f"drive_delay_ms={self.drive_delay_ms:.1f} ({self.drive_delay_steps} steps), "
+                f"steer_slew_rate={self.steer_slew_rate:.2f} rad/s, "
                 f"lidar_noise_std={lidar_noise_std:.4f} m, lidar_dropout_prob={self.lidar_dropout_prob:.3f}, "
                 f"odom_noise=({self.odom_pos_noise_std:.3f} m, {self.odom_yaw_noise_std:.3f} rad)"
             )
