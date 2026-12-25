@@ -97,7 +97,12 @@ class Controller(Node):
         self.rate = 40
         self.state = "GB_TRACK"
 
-        self.LUT_name = self.get_parameter('LU_table').value if self.has_parameter('LU_table') and self.get_parameter('LU_table').value is not None else "NUC1_hangar_pacejka"
+        if self.has_parameter('LU_table') and self.get_parameter('LU_table').value is not None:
+            self.LUT_name = self.get_parameter('LU_table').value
+        elif self.has_parameter('LUT_name') and self.get_parameter('LUT_name').value is not None:
+            self.LUT_name = self.get_parameter('LUT_name').value
+        else:
+            self.LUT_name = "NUC1_hangar_pacejka"
         self.get_logger().info(f"Using {self.LUT_name}")
         
         self.mode = self.get_parameter('mode').value if self.has_parameter('mode') and self.get_parameter('mode').value is not None else "MAP"
@@ -325,12 +330,29 @@ class Controller(Node):
             self.l1_params = yaml.safe_load(f)['controller']['ros__parameters']
 
         self.wheelbase = 0.33
+        profile_loaded = False
         try:
             from race_bringup.profile_loader import load_profile
             profile = load_profile()
             self.wheelbase = float(profile['geometry_mass']['wheelbase'])
+            profile_loaded = True
         except Exception:
             pass
+        if not profile_loaded:
+            try:
+                if not self.sim:
+                    vesc_cfg = os.path.join(bringup_path, 'config', self.racecar_version, 'vesc.yaml')
+                    if os.path.exists(vesc_cfg):
+                        with open(vesc_cfg, 'r') as f:
+                            self.wheelbase = float(yaml.safe_load(f)['vesc_to_odom_node']['ros__parameters']['wheelbase'])
+                else:
+                    sim_cfg = os.path.join(bringup_path, 'config', 'SIM', 'sim_params.yaml')
+                    if os.path.exists(sim_cfg):
+                        with open(sim_cfg, 'r') as f:
+                            cp = yaml.safe_load(f)
+                            self.wheelbase = float(cp['lr'] + cp['lf'])
+            except Exception:
+                pass
 
         self.mppi_controller = MPPI_Controller(wheelbase=self.wheelbase)
         self.mppi_controller.warmup()
@@ -733,12 +755,18 @@ class Controller(Node):
             # Closed-loop reverse drive command
             speed = -0.7
             if self.scan is not None and len(self.scan.ranges) > 0:
-                n = len(self.scan.ranges)
+                ranges = np.asarray(self.scan.ranges, dtype=np.float64)
+                n = len(ranges)
                 # In ROS LaserScan (-135 to +135 deg):
                 # Indices [0.25n:0.45n] are -67.5 to -13.5 deg (RIGHT side)
                 # Indices [0.55n:0.75n] are +13.5 to +67.5 deg (LEFT side)
-                right_mean = float(np.nanmean(self.scan.ranges[int(n*0.25):int(n*0.45)]))
-                left_mean = float(np.nanmean(self.scan.ranges[int(n*0.55):int(n*0.75)]))
+                # Filter out non-finite (inf/nan) LiDAR dropouts so inf <= inf never reverses into a wall
+                right_slice = ranges[int(n*0.25):int(n*0.45)]
+                left_slice = ranges[int(n*0.55):int(n*0.75)]
+                right_fin = right_slice[np.isfinite(right_slice) & (right_slice > 0.05)]
+                left_fin = left_slice[np.isfinite(left_slice) & (left_slice > 0.05)]
+                right_mean = float(np.median(right_fin)) if len(right_fin) > 0 else 10.0
+                left_mean = float(np.median(left_fin)) if len(left_fin) > 0 else 10.0
                 # If left wall is closer (left_mean <= right_mean), reverse-steer left (+0.22)
                 # so the rear swings left and the front swings RIGHT into open space away from the left wall
                 steer = 0.22 if left_mean <= right_mean else -0.22

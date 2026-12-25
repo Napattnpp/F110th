@@ -431,7 +431,10 @@ class Detect(Node):
 
         for i in range(1, len(cloudPoints_list)):
             curr_range = valid_ranges[i]
-            d_max = curr_range * div_const + 3 * sigma
+            # Scale breakpoint threshold by actual angular step (capped at 4 missing beams)
+            # so isolated inf LiDAR dropouts do not shatter continuous walls into ghost clusters.
+            gap_steps = min(4.0, max(1.0, abs(float(valid_angles[i] - valid_angles[i - 1])) / max(float(d_phi), 1e-6)))
+            d_max = curr_range * div_const * gap_steps + 3 * sigma
 
             dist_to_next_point = distances[i - 1]
             curr_point = (cloudPoints_list[i][0], cloudPoints_list[i][1])

@@ -4,15 +4,15 @@ detect:
     lambda: 10 # minimum reliables detection angle in degrees
     sigma: 0.02 # standard deviation of noise for RPLIDAR S1
     min_2_points_dist: 0.01 # minimum distance between two points
-    min_obs_size: 5
+    min_obs_size: 8
     max_obs_size: 0.72
     max_viewing_distance: 10.0
-    boundaries_inflation: 0.20 # Track wall safety margin: rejects apex wall clipping while preserving obstacle detection on narrow tracks
+    boundaries_inflation: 0.28 # Track wall safety margin: rejects jitter/apex wall ghosts while keeping <0.5m obstacles visible
 
 tracking:
   ros__parameters:
     rate: 40 # rate at which the node is running
-    min_persistence_frames: 2 # require 2 consecutive matched frames to suppress ghost obstacles while minimizing detection latency
+    min_persistence_frames: 3 # require 3 consecutive matched frames to suppress ghost obstacles under noise/jitter
     min_nb_meas: 5 # minimum number of measurements before static/dynamic voting
     ttl_static: 15 # time-to-live for static obstacles to prevent corner dropout
     P_vs: 0.2 # proportional gain for the vs

@@ -1,6 +1,6 @@
 controller:
   ros__parameters:
-    LUT_name: "ORIN1_hangar_pacejka"
+    LU_table: "ORIN1_hangar_pacejka"  # Matches controller_manager param (Day-1: replace symlink with fitted comp-floor LUT)
     # ── Lookahead distance: L1 = q_l1 + speed * m_l1, clipped to [t_clip_min, t_clip_max] ──
     # m_l1 = 0.70 provides sufficient lookahead at race speeds (v > 2.5 m/s) to prevent steering wobble / hunting
     t_clip_min: 0.42      # Responsive turn-in for tight hairpins without late apex overshoot
