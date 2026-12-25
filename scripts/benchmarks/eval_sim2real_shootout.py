@@ -733,7 +733,10 @@ def run_entry(
     try:
         extra_base = f" realistic:={realistic_str}"
         if profile == "realistic":
-            extra_base += f" sim_mu:={args.sim_mu}"
+            if getattr(args, "sim_preset", None):
+                extra_base += f" sim_preset:={args.sim_preset.lower()}"
+            if args.sim_mu is not None:
+                extra_base += f" sim_mu:={args.sim_mu}"
             if args.sim_seed is not None:
                 extra_base += f" sim_seed:={args.sim_seed}"
         base_cmd = (
@@ -897,7 +900,8 @@ def main() -> int:
     parser.add_argument("--profiles", default="clean,realistic", help="Comma-separated profiles: clean,realistic")
     parser.add_argument("--modes", default=",".join(ALL_MODES), help="Comma-separated modes: solo_endurance,static_qual,h2h")
     parser.add_argument("--traj", default="minimum_curvature", help="Trajectory type")
-    parser.add_argument("--sim-mu", type=float, default=0.70, help="Tire friction mu for realistic profile")
+    parser.add_argument("--sim-preset", default=None, help="Digital-twin preset for realistic profile: slippery,medium,grippy")
+    parser.add_argument("--sim-mu", type=float, default=None, help="Optional tire friction mu override for realistic profile")
     parser.add_argument("--sim-seed", type=int, default=42, help="Deterministic seed for realistic noise")
     parser.add_argument("--solo-laps", type=int, default=10, help="Laps for solo_endurance mode")
     parser.add_argument("--qual-laps", type=int, default=3, help="Laps for static_qual mode")
