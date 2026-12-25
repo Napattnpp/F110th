@@ -20,6 +20,7 @@ ENV ROS_DISTRO=humble
 # 3. Cyclone DDS Configuration
 COPY ./configs/dds/cyclonedds_car.xml /etc/cyclonedds.xml
 ENV CYCLONEDDS_URI=file:///etc/cyclonedds.xml
+ENV NUMBA_CACHE_DIR=/tmp/numba_cache
 
 # 4. Additional installations
 # NOTE: micro-ROS is NOT installed here. The dustynv base image provides

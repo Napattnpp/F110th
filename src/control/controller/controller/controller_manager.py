@@ -302,7 +302,9 @@ class Controller(Node):
             self.l1_params = yaml.safe_load(f)
             self.l1_params = self.l1_params['controller']['ros__parameters']
 
-        self.create_subscription(Imu,'/vesc/sensors/imu/raw', self.imu_cb, 10) # acceleration subscriber for steer change
+        self.imu_topic = str(self.l1_params.get("imu_topic", "/vesc/sensors/imu/raw"))
+        self.imu_long_accel_axis = str(self.l1_params.get("imu_long_accel_axis", "-y")).strip().lower()
+        self.create_subscription(Imu, self.imu_topic, self.imu_cb, 10) # acceleration subscriber for steer change
         self.acc_now = np.zeros(10) # rolling buffer for acceleration
 
         self.map_controller = MAP_Controller(
@@ -472,7 +474,9 @@ class Controller(Node):
                 self.get_logger().warn(f"Failed to load wheelbase parameter from file: {e}. Using default wheelbase: 0.33m")
         
 
-        self.create_subscription(Imu,'/vesc/sensors/imu/raw', self.imu_cb, 10) # acceleration subscriber for steer change
+        self.imu_topic = str(self.l1_params.get("imu_topic", "/vesc/sensors/imu/raw"))
+        self.imu_long_accel_axis = str(self.l1_params.get("imu_long_accel_axis", "-y")).strip().lower()
+        self.create_subscription(Imu, self.imu_topic, self.imu_cb, 10) # acceleration subscriber for steer change
         self.acc_now = np.zeros(10) # rolling buffer for acceleration
 
         self.pp_controller = PP_Controller(
@@ -695,9 +699,18 @@ class Controller(Node):
         self.waypoint_safety_counter = 0
 
     def imu_cb(self, data):
-        # save acceleration in a rolling buffer
+        # save longitudinal acceleration in a rolling buffer using configured IMU axis
+        # ("-y" = legacy 90-deg rotated VESC IMU; "x" = standard base_link-aligned ICM-20948 on ORIN1)
         self.acc_now[1:] = self.acc_now[:-1]
-        self.acc_now[0] = -data.linear_acceleration.y # vesc is rotated 90 deg, so (-acc_y) == (long_acc)
+        axis = getattr(self, "imu_long_accel_axis", "-y")
+        if axis == "x":
+            self.acc_now[0] = float(data.linear_acceleration.x)
+        elif axis == "-x":
+            self.acc_now[0] = -float(data.linear_acceleration.x)
+        elif axis == "y":
+            self.acc_now[0] = float(data.linear_acceleration.y)
+        else:
+            self.acc_now[0] = -float(data.linear_acceleration.y)
 
     def car_state_frenet_cb(self, data: Odometry):
         s = data.pose.pose.position.x
