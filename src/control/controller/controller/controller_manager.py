@@ -24,6 +24,8 @@ from controller.map import MAP_Controller
 from controller.pp import PP_Controller
 from controller.ftg import FTG_Controller
 from controller.mppi import MPPI_Controller
+from controller.frenet_lattice import FrenetLatticePlanner
+from controller.cbf_shield import LiDARCBFShield
 from rcl_interfaces.msg import ParameterValue, ParameterType, ParameterDescriptor, FloatingPointRange, IntegerRange
 from tf_transformations import quaternion_from_euler
 from race_bringup.parameter_event_handler import ParameterEventHandler
@@ -127,7 +129,10 @@ class Controller(Node):
         self.track_length = None
         self.opponent = None
         self.global_wpnts_mppi = None
+        self.global_wpnts_lattice = None
         self.mppi_obstacles = np.empty((0, 5), dtype=np.float64)
+        self.lattice_obstacles = np.empty((0, 5), dtype=np.float64)
+        self.scan = None
         self.qual_speed_scale = 1.0
         self._last_recovery_exit_sec = None
         self._prev_state = "GB_TRACK"
@@ -161,6 +166,10 @@ class Controller(Node):
         elif self.mode == "MPPI":
             self.get_logger().info("Initializing LP-MPPI controller mode")
             self.init_mppi_controller()
+            self.prioritize_dyn = True
+        elif self.mode == "LATTICE":
+            self.get_logger().info("Initializing Frenet Lattice + CBF Shield controller mode")
+            self.init_lattice_controller()
             self.prioritize_dyn = True
         else:
             self.get_logger().error(f"Invalid mode: {self.mode}")
@@ -367,6 +376,53 @@ class Controller(Node):
         )
         self.mppi_controller.warmup()
 
+    def init_lattice_controller(self):
+        # Reuse MAP tracker (with calibrated Pacejka LUT) on the winning Frenet lattice trajectory
+        self.init_map_controller()
+
+        bringup_path = get_package_share_directory('race_bringup')
+        self.wheelbase = 0.33
+        profile_loaded = False
+        try:
+            from race_bringup.profile_loader import load_profile
+            profile = load_profile()
+            self.wheelbase = float(profile['geometry_mass']['wheelbase'])
+            profile_loaded = True
+        except Exception:
+            pass
+        if not profile_loaded:
+            try:
+                if not self.sim:
+                    vesc_cfg = os.path.join(bringup_path, 'config', self.racecar_version, 'vesc.yaml')
+                    if os.path.exists(vesc_cfg):
+                        with open(vesc_cfg, 'r') as f:
+                            self.wheelbase = float(yaml.safe_load(f)['vesc_to_odom_node']['ros__parameters']['wheelbase'])
+                else:
+                    sim_cfg = os.path.join(bringup_path, 'config', 'SIM', 'sim_params.yaml')
+                    if os.path.exists(sim_cfg):
+                        with open(sim_cfg, 'r') as f:
+                            cp = yaml.safe_load(f)
+                            self.wheelbase = float(cp['lr'] + cp['lf'])
+            except Exception:
+                pass
+
+        t_delay = float(self.get_parameter('lattice_t_delay').value) if self.has_parameter('lattice_t_delay') else 0.045
+        mu_eff = float(self.get_parameter('lattice_mu_eff').value) if self.has_parameter('lattice_mu_eff') else 0.72
+        max_steer_rate = float(self.get_parameter('lattice_max_steer_rate').value) if self.has_parameter('lattice_max_steer_rate') else 2.8
+
+        self.lattice_planner = FrenetLatticePlanner(
+            wheelbase=self.wheelbase,
+            max_steer_rate=max_steer_rate,
+            mu_eff=mu_eff,
+            t_delay=t_delay,
+            ctrl_dt=1.0 / float(self.rate),
+        )
+        self.lattice_planner.warmup()
+        self.cbf_shield = LiDARCBFShield(
+            wheelbase=self.wheelbase,
+            t_delay=t_delay,
+        )
+
     def init_pp_controller(self):
 
         # get l1 parameres
@@ -543,6 +599,10 @@ class Controller(Node):
             [wpnt.x_m, wpnt.y_m, wpnt.psi_rad, wpnt.vx_mps, wpnt.d_left, wpnt.d_right, wpnt.kappa_radpm]
             for wpnt in data.wpnts
         ], dtype=np.float64)
+        self.global_wpnts_lattice = np.array([
+            [wpnt.x_m, wpnt.y_m, wpnt.psi_rad, wpnt.vx_mps, wpnt.d_left, wpnt.d_right, wpnt.kappa_radpm, wpnt.s_m]
+            for wpnt in data.wpnts
+        ], dtype=np.float64)
 
     def obstacle_cb(self, data:ObstacleArray):
         if len(data.obstacles) > 0 and \
@@ -568,6 +628,21 @@ class Controller(Node):
                     self.opponent = [opponent_s, opponent_d, opponent_vs, opponent_static, opponent_visible]
         else:
             self.opponent = None
+
+        # Populate Frenet obstacle array for Lattice [s_center, d_center, vs, radius, is_static]
+        if len(data.obstacles) > 0:
+            self.lattice_obstacles = np.array([
+                [
+                    float(o.s_center),
+                    float(o.d_center),
+                    0.0 if o.is_static else float(o.vs),
+                    max(0.18, 0.5 * float(o.size)),
+                    1.0 if o.is_static else 0.0,
+                ]
+                for o in data.obstacles
+            ], dtype=np.float64)
+        else:
+            self.lattice_obstacles = np.empty((0, 5), dtype=np.float64)
 
         # Populate full Cartesian obstacle list for MPPI [x, y, vx, vy, radius]
         if len(data.obstacles) > 0 and hasattr(self, 'converter') and self.global_wpnts_mppi is not None:
@@ -663,6 +738,46 @@ class Controller(Node):
         )
         self.visualize_steering(steering_angle)
         self.l1_pub.publish(Point(x=float(idx_nearest), y=0.0))
+        return speed, steering_angle
+
+    def lattice_cycle(self):
+        speed_cap = None
+        if self._last_recovery_exit_sec is not None:
+            dt_rec = self.get_clock().now().nanoseconds * 1e-9 - self._last_recovery_exit_sec
+            if 0.0 <= dt_rec < 1.5:
+                speed_cap = 2.2
+
+        traj, delayed_pose, delayed_v, feasible = self.lattice_planner.plan(
+            self.position_in_map,
+            self.speed_now,
+            self.global_wpnts_lattice,
+            self.track_length,
+            self.lattice_obstacles,
+            speed_scale=self.qual_speed_scale,
+            speed_cap=speed_cap,
+        )
+        if len(traj) == 0:
+            return 0.0, 0.0
+
+        # Track winning lattice trajectory with MAP (delay-compensated pose + Pacejka LUT)
+        track_state = "OVERTAKE" if len(self.lattice_obstacles) > 0 else "GB_TRACK"
+        speed, _, _, steering_angle, L1_point, L1_distance, idx_nearest = self.map_controller.main_loop(
+            track_state,
+            delayed_pose,
+            traj,
+            delayed_v,
+            self.opponent,
+            self.position_in_map_frenet,
+            self.acc_now,
+            self.track_length,
+        )
+        # Analytical raw-/scan CBF safety shield
+        speed, steering_angle = self.cbf_shield.filter(speed, steering_angle, self.speed_now, self.scan)
+        self.lattice_planner.record_command(steering_angle, speed)
+
+        self.set_lookahead_marker(L1_point, 100)
+        self.visualize_steering(steering_angle)
+        self.l1_pub.publish(Point(x=float(idx_nearest), y=float(L1_distance)))
         return speed, steering_angle
 
     def map_cycle(self):
@@ -797,6 +912,8 @@ class Controller(Node):
             speed, steer = self.pp_cycle()
         elif self.mode == "MPPI":
             speed, steer = self.mppi_cycle()
+        elif self.mode == "LATTICE":
+            speed, steer = self.lattice_cycle()
         elif self.mode == "FTG":
             speed, steer = self.ftg_cycle()
         else:
