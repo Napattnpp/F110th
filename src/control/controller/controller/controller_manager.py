@@ -138,7 +138,6 @@ class Controller(Node):
         self._prev_state = "GB_TRACK"
         self.waypoint_array_in_map = None
         self.speed_now = None
-        self.yaw_rate_now = 0.0
         self.position_in_map = None
         self.position_in_map_frenet = None
         self.waypoint_safety_counter = 0
@@ -408,7 +407,7 @@ class Controller(Node):
                 pass
 
         t_delay = float(self.get_parameter('lattice_t_delay').value) if self.has_parameter('lattice_t_delay') else 0.045
-        mu_eff = float(self.get_parameter('lattice_mu_eff').value) if self.has_parameter('lattice_mu_eff') else 0.72
+        mu_eff = float(self.get_parameter('lattice_mu_eff').value) if self.has_parameter('lattice_mu_eff') else 0.78
         max_steer_rate = float(self.get_parameter('lattice_max_steer_rate').value) if self.has_parameter('lattice_max_steer_rate') else 2.8
 
         self.lattice_planner = FrenetLatticePlanner(
@@ -666,7 +665,6 @@ class Controller(Node):
 
     def odom_cb(self, data: Odometry):
         self.speed_now = data.twist.twist.linear.x
-        self.yaw_rate_now = float(data.twist.twist.angular.z)
 
     def car_state_cb(self, data: PoseStamped):
         x = data.pose.position.x
@@ -749,9 +747,6 @@ class Controller(Node):
             if 0.0 <= dt_rec < 1.5:
                 speed_cap = 2.2
 
-        # Online tire-road friction observer (SRC-237)
-        mu_hat = self.lattice_planner.update_friction_estimate(self.speed_now, self.yaw_rate_now)
-
         traj, delayed_pose, delayed_v, feasible = self.lattice_planner.plan(
             self.position_in_map,
             self.speed_now,
@@ -764,24 +759,20 @@ class Controller(Node):
         if len(traj) == 0:
             return 0.0, 0.0
 
-        # Track winning lattice trajectory with MAP (pass GB_TRACK & opponent=None so map.py:258
-        # never hard-brakes to 0.0 m/s on a clean lattice pass; LATTICE + CBFShield own spacing!)
+        # Track winning lattice trajectory with MAP (delay-compensated pose + Pacejka LUT)
+        track_state = "OVERTAKE" if len(self.lattice_obstacles) > 0 else "GB_TRACK"
         speed, _, _, steering_angle, L1_point, L1_distance, idx_nearest = self.map_controller.main_loop(
-            "GB_TRACK",
+            track_state,
             delayed_pose,
             traj,
             delayed_v,
-            None,
+            self.opponent,
             self.position_in_map_frenet,
             self.acc_now,
             self.track_length,
         )
-        # GS-MPPI Smooth Soft-Min Composite CBF + SOfAR adaptive decay shield
-        abs_kappa = abs(float(traj[0, 5])) if len(traj) > 0 else 0.0
-        speed, steering_angle = self.cbf_shield.filter(
-            speed, steering_angle, self.speed_now, self.scan,
-            mu_hat=mu_hat, abs_kappa=abs_kappa,
-        )
+        # Analytical raw-/scan CBF safety shield
+        speed, steering_angle = self.cbf_shield.filter(speed, steering_angle, self.speed_now, self.scan)
         self.lattice_planner.record_command(steering_angle, speed)
 
         self.set_lookahead_marker(L1_point, 100)

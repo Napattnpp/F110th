@@ -1,11 +1,8 @@
-"""Numba-Vectorized Quintic Frenet Multi-Trajectory Sampling Lattice (Contender C v5).
+"""Numba-Vectorized Quintic Frenet Multi-Trajectory Sampling Lattice (Contender C).
 
-Paper-driven upgrades:
-- FSDP / FrenetTenth (SRC-238, SRC-034): exact (1 - kappa_r * d) curvature scaling,
-  kinematic steerability pruning, lateral jerk penalty, 9x3=27 speed-adaptive horizons,
-  and step-integrated time t_m.
-- SOfAR (SRC-228): velocity & friction-coupled elliptical obstacle barrier a_j(v_rel, mu_hat).
-- Online Tire-Road Friction Observer mu_hat (Wegrzynowski et al. 2024, SRC-237).
+Generates 21 smooth quintic lateral trajectories (7 offsets x 3 horizons) plus an
+in-lane braking fallback every tick (<3 ms on CPU), pruning wall/static/dynamic
+collisions and profiling speeds via friction-circle + backward Euler braking.
 """
 
 from collections import deque
@@ -24,7 +21,8 @@ def _wrap_angle(a: float) -> float:
 @njit(cache=True, fastmath=True)
 def _wrap_s_diff(ds: float, track_len: float) -> float:
     half = 0.5 * track_len
-    return (ds + half) % track_len - half
+    d = (ds + half) % track_len - half
+    return d
 
 
 @njit(cache=True, fastmath=True)
@@ -60,26 +58,27 @@ def _plan_lattice_numba(
     wp_kappa: np.ndarray,
     track_len: float,
     obs_frenet: np.ndarray,
-    mu_hat: float,
+    mu_eff: float,
     a_brake: float,
     a_accel: float,
     wall_margin: float,
     car_radius: float,
     max_speed: float,
-    max_kappa: float,
 ) -> Tuple[np.ndarray, float, bool]:
-    """Evaluate 9 offsets x 3 speed-adaptive horizons quintic lattice + braking fallback."""
-    M = 20
-    n_obs = obs_frenet.shape[0]
-    a_lat_lim = max(2.0, 0.88 * mu_hat * 9.81)
-    a_min_stop = max(2.2, 0.78 * mu_hat * 9.81)
+    """Evaluate 7 offsets x 3 horizons quintic lattice + in-lane braking fallback.
 
-    # Speed-adaptive horizons (FSDP / FrenetTenth)
-    h0 = max(1.3, 0.45 * v0)
-    h1 = max(2.5, 0.80 * v0)
-    h2 = max(4.2, 1.25 * v0)
-    horizons = np.array([h0, h1, h2], dtype=np.float64)
-    fracs = np.array([-0.95, -0.75, -0.50, -0.25, 0.0, 0.25, 0.50, 0.75, 0.95], dtype=np.float64)
+    Returns:
+      traj: (M, 8) array in MAP waypoint format [x, y, v, norm_tb, s, kappa, psi, ax]
+      chosen_df: winning terminal lateral offset (for hysteresis)
+      feasible: True if a collision-free lattice candidate won, False if braking fallback
+    """
+    M = 20
+    n_wp = wp_x.shape[0]
+    n_obs = obs_frenet.shape[0]
+    a_lat_lim = max(2.0, mu_eff * 9.81)
+
+    horizons = np.array([1.6, 3.0, 5.2], dtype=np.float64)
+    fracs = np.array([-0.95, -0.65, -0.35, 0.0, 0.35, 0.65, 0.95], dtype=np.float64)
 
     best_cost = 1e18
     best_df = 0.0
@@ -87,6 +86,7 @@ def _plan_lattice_numba(
     best_traj = np.zeros((M, 8), dtype=np.float64)
     cand_traj = np.zeros((M, 8), dtype=np.float64)
 
+    # Clamp initial slope to avoid wild quintic overshoots on high yaw error
     c1 = d0_dot
     if c1 > 0.45:
         c1 = 0.45
@@ -101,7 +101,7 @@ def _plan_lattice_numba(
         dl_end = max(0.0, wp_dl[end_idx] - wall_margin)
         dr_end = max(0.0, wp_dr[end_idx] - wall_margin)
 
-        for f_i in range(9):
+        for f_i in range(7):
             frac = fracs[f_i]
             if frac > 0.0:
                 d_f = frac * dl_end
@@ -121,10 +121,8 @@ def _plan_lattice_numba(
             min_obs_clr = 10.0
             sum_d2 = 0.0
             sum_dd2 = 0.0
-            sum_ddd2 = 0.0
             hint = start_idx
-            t_m = 0.0
-            v_prev_step = max(v0, 1.2)
+            v_est = max(v0, 1.8)
 
             for m in range(M):
                 tau = float(m) / float(M - 1)
@@ -137,7 +135,6 @@ def _plan_lattice_numba(
                 d_m = d0 + c1 * L * tau + A * tau3 + B * tau4 + C * tau5
                 d_prime = c1 + (3.0 * A * tau2 + 4.0 * B * tau3 + 5.0 * C * tau4) / L
                 d_ddot = (6.0 * A * tau + 12.0 * B * tau2 + 20.0 * C * tau3) / (L * L)
-                d_ddd = (6.0 * A + 24.0 * B * tau + 60.0 * C * tau2) / (L * L * L)
 
                 s_m = (s0 + u) % track_len
                 idx = _lookup_s_idx(s_m, wp_s, hint)
@@ -154,35 +151,8 @@ def _plan_lattice_numba(
                 if w_clr < min_wall_clr:
                     min_wall_clr = w_clr
 
-                # Exact Frenet curvature with (1 - kappa_r * d) scaling (FSDP Eq. 11 / FrenetTenth)
-                kr = wp_kappa[idx]
-                one_minus_kd = 1.0 - kr * d_m
-                if one_minus_kd < 0.25:
-                    one_minus_kd = 0.25
-                d_prime_s = d_prime / one_minus_kd
-                kappa_true = (kr + d_ddot / (one_minus_kd * one_minus_kd)) / (
-                    one_minus_kd * ((1.0 + d_prime_s * d_prime_s) ** 1.5)
-                )
-                abs_k = abs(kappa_true)
-                if abs_k > max_kappa * 1.05:
-                    ok = False
-                    break
-
-                # Friction-coupled cornering speed + modest straight passing boost
-                v_lat = math.sqrt(a_lat_lim / max(abs_k, 0.05))
-                v_m = wp_v[idx]
-                if n_obs > 0 and abs(d_f) > 0.15 and abs_k < 0.22:
-                    v_m = v_m * 1.12
-                if v_lat < v_m:
-                    v_m = v_lat
-                if max_speed < v_m:
-                    v_m = max_speed
-
-                # Step-integrated trajectory time (FSDP Eq. 7)
-                if m > 0:
-                    t_m += ds_step / max(v_prev_step, 0.6)
-
-                # SOfAR velocity-aware elliptical obstacle barrier (SRC-228 Eq. 3)
+                # Spatiotemporal obstacle clearance check (static zero-touch + dynamic propagation)
+                t_m = u / v_est
                 for o in range(n_obs):
                     os0 = obs_frenet[o, 0]
                     od0 = obs_frenet[o, 1]
@@ -191,17 +161,13 @@ def _plan_lattice_numba(
                     o_static = obs_frenet[o, 4] > 0.5
                     os_t = os0 if o_static else ((os0 + ovs * t_m) % track_len)
                     ds_o = abs(_wrap_s_diff(s_m - os_t, track_len))
-
-                    v_rel = v_prev_step - (0.0 if o_static else ovs)
-                    if v_rel < 0.0:
-                        v_rel = 0.0
-                    # Velocity-coupled longitudinal semi-axis (capped so close-range maneuvers stay feasible)
-                    a_j = (orad + 0.24) + min(0.75, 0.35 * (v_rel * v_rel) / (2.0 * a_min_stop))
-                    b_j = car_radius + orad + (0.11 if o_static else 0.09)
-                    if ds_o < a_j:
+                    long_rad = orad + 0.28
+                    lat_rad = car_radius + orad + 0.10
+                    if ds_o < long_rad:
                         dd_o = abs(d_m - od0)
-                        h_obs = (ds_o / a_j) ** 2 + (dd_o / b_j) ** 2 - 1.0
-                        if h_obs < 0.0:
+                        # Elliptical body clearance avoids false corner-pruning on smooth S-curves
+                        norm_e = (ds_o / long_rad) ** 2 + (dd_o / lat_rad) ** 2
+                        if norm_e < 1.0:
                             ok = False
                             break
                         lat_gap = dd_o - (car_radius + orad)
@@ -210,10 +176,25 @@ def _plan_lattice_numba(
                 if not ok:
                     break
 
+                # Convert Frenet (s_m, d_m) -> Cartesian + curvature-split friction-circle speed
                 wpsi = wp_psi[idx]
                 x_m = wp_x[idx] - d_m * math.sin(wpsi)
                 y_m = wp_y[idx] + d_m * math.cos(wpsi)
-                psi_m = _wrap_angle(wpsi + math.atan(d_prime_s))
+                kappa_m = wp_kappa[idx] + d_ddot
+                abs_k = abs(kappa_m)
+                # Conservative corner grip (mu=0.66 for |kappa|>=0.20) prevents realistic low-mu wall clips
+                # while keeping full mu_eff straight/gentle-sweep pace and modest passing boost
+                mu_local = mu_eff if abs_k < 0.20 else (0.66 if mu_eff > 0.66 else mu_eff)
+                v_lat = math.sqrt((mu_local * 9.81 * 0.92) / max(abs_k, 0.05))
+                v_m = wp_v[idx]
+                if n_obs > 0 and abs(d_f) > 0.15 and abs_k < 0.22:
+                    v_m = v_m * 1.12
+                if v_lat < v_m:
+                    v_m = v_lat
+                if max_speed < v_m:
+                    v_m = max_speed
+
+                psi_m = _wrap_angle(wpsi + math.atan(d_prime))
                 tb_sum = dl_m + dr_m
                 norm_tb = (w_clr / tb_sum) if tb_sum > 1e-4 else 0.5
 
@@ -222,19 +203,17 @@ def _plan_lattice_numba(
                 cand_traj[m, 2] = v_m
                 cand_traj[m, 3] = norm_tb
                 cand_traj[m, 4] = s_m
-                cand_traj[m, 5] = kappa_true
+                cand_traj[m, 5] = kappa_m
                 cand_traj[m, 6] = psi_m
                 cand_traj[m, 7] = 0.0
 
-                v_prev_step = v_m
                 sum_d2 += d_m * d_m
                 sum_dd2 += d_ddot * d_ddot
-                sum_ddd2 += d_ddd * d_ddd
 
             if not ok:
                 continue
 
-            # Backward Euler braking + forward accel pass (friction-coupled a_brake, a_accel)
+            # Anchor rejoin speed at horizon end & run backward braking + forward accel pass
             for m in range(M - 2, -1, -1):
                 v_next = cand_traj[m + 1, 2]
                 v_brk = math.sqrt(v_next * v_next + 2.0 * a_brake * ds_step)
@@ -258,13 +237,12 @@ def _plan_lattice_numba(
                 -2.2 * mean_v
                 + 1.4 * (d_f * d_f)
                 + 0.45 * (sum_d2 / float(M))
-                + 0.25 * (sum_dd2 / float(M))
-                + 0.015 * (sum_ddd2 / float(M))
+                + 0.30 * (sum_dd2 / float(M))
                 + 0.40 / max(min_clr - wall_margin + 0.08, 0.06)
                 + obs_clr_pen
                 + 0.85 * abs(d_f - last_df)
                 + commit_bonus
-                - 0.12 * L
+                - 0.15 * L  # mildly prefer longer, smoother horizons when feasible
             )
 
             if cost < best_cost:
@@ -315,14 +293,13 @@ def _plan_lattice_numba(
 
 
 class FrenetLatticePlanner:
-    """Delay-compensated Numba Frenet Multi-Trajectory Lattice Planner (Contender C v5)."""
+    """Delay-compensated Numba Frenet Multi-Trajectory Lattice Planner (Contender C)."""
 
     def __init__(
         self,
         wheelbase: float = 0.33,
-        max_steer: float = 0.40,
         max_steer_rate: float = 2.8,
-        mu_eff: float = 0.72,
+        mu_eff: float = 0.78,
         t_delay: float = 0.045,
         ctrl_dt: float = 0.025,
         wall_margin: float = 0.20,
@@ -330,11 +307,8 @@ class FrenetLatticePlanner:
         max_speed: float = 7.2,
     ) -> None:
         self.wheelbase = float(wheelbase)
-        self.max_steer = float(max_steer)
-        self.max_kappa = math.tan(self.max_steer) / max(self.wheelbase, 0.1)
         self.max_steer_rate = float(max_steer_rate)
         self.mu_eff = float(mu_eff)
-        self.mu_hat = float(np.clip(mu_eff, 0.45, 0.98))
         self.t_delay = max(0.0, float(t_delay))
         self.ctrl_dt = max(0.005, float(ctrl_dt))
         self.wall_margin = float(wall_margin)
@@ -361,31 +335,9 @@ class FrenetLatticePlanner:
         _plan_lattice_numba(
             0.0, 0.0, 0.0, 2.0, 0, 0.0,
             s_arr, z, z, s_arr, o * 3.0, o, o, z, 5.1,
-            obs, self.mu_hat, 3.8, 3.5, self.wall_margin, self.car_radius,
-            self.max_speed, self.max_kappa,
+            obs, self.mu_eff, 3.8, 4.0, self.wall_margin, self.car_radius, self.max_speed,
         )
         self._warmed_up = True
-
-    def update_friction_estimate(self, v_now: float, omega_meas: float) -> float:
-        """Online tire-road friction mu_hat observer (Wegrzynowski et al. 2024, SRC-237)."""
-        v_f = float(v_now or 0.0)
-        om_f = float(omega_meas or 0.0)
-        steer_delayed = self._cmd_hist[0][0] if self._cmd_hist else self._last_eff_steer
-        if v_f > 1.5 and abs(steer_delayed) > 0.07:
-            omega_kin = (v_f / self.wheelbase) * math.tan(steer_delayed)
-            if abs(omega_kin) > 0.35 and (om_f * omega_kin) > 0.0:
-                r_grip = min(1.15, max(0.35, abs(om_f) / abs(omega_kin)))
-                ay_meas = abs(v_f * om_f)
-                if r_grip < 0.88 and ay_meas > 1.5:
-                    # Understeer/tire saturation: drop mu_hat fast (asymmetric safety)
-                    mu_obs = min(0.95, max(0.45, (ay_meas / 9.81) / 0.92))
-                    self.mu_hat = 0.82 * self.mu_hat + 0.18 * mu_obs
-                elif r_grip >= 0.94 and ay_meas > (self.mu_hat * 9.81 * 0.72):
-                    # Clean high-g cornering with zero understeer: slowly raise mu_hat
-                    mu_obs = min(0.95, (ay_meas / 9.81) / 0.82)
-                    self.mu_hat = 0.98 * self.mu_hat + 0.02 * mu_obs
-        self.mu_hat = float(np.clip(self.mu_hat, 0.45, 0.98))
-        return self.mu_hat
 
     def record_command(self, steer_cmd: float, speed_cmd: float) -> None:
         """Record latest control command into the delay compensation FIFO."""
@@ -486,15 +438,12 @@ class FrenetLatticePlanner:
                 dyn_mask = obs_arr[:, 4] < 0.5
                 obs_arr[dyn_mask, 0] = (obs_arr[dyn_mask, 0] + obs_arr[dyn_mask, 2] * self.t_delay) % float(track_length)
 
-        a_brake = min(4.2, 0.78 * self.mu_hat * 9.81)
-        a_accel = min(4.0, 0.72 * self.mu_hat * 9.81)
         eff_max_v = self.max_speed if speed_cap is None else min(self.max_speed, float(speed_cap))
         traj, chosen_df, feasible = _plan_lattice_numba(
             s0, d0, d0_dot, delayed_v, start_idx, self._last_df,
             wp_x, wp_y, wp_psi, wp_s, wp_v, wp_dl, wp_dr, wp_kappa,
             float(track_length), obs_arr,
-            self.mu_hat, a_brake, a_accel, self.wall_margin, self.car_radius,
-            eff_max_v, self.max_kappa,
+            self.mu_eff, 3.8, 4.0, self.wall_margin, self.car_radius, eff_max_v,
         )
         self._last_df = float(chosen_df)
         return traj, delayed_pose, delayed_v, bool(feasible)
