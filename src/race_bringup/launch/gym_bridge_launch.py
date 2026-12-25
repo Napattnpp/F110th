@@ -106,6 +106,10 @@ def launch_setup(context, *args, **kwargs):
     has_opp = num_agent > 1
     oracle_arg_val = LaunchConfiguration('oracle').perform(context).strip().lower()
     oracle_mode = oracle_arg_val in ('true', '1')
+    realistic_arg_val = LaunchConfiguration('realistic').perform(context).strip().lower()
+    realistic_sim = realistic_arg_val in ('true', '1')
+    sim_seed_str = LaunchConfiguration('sim_seed').perform(context).strip()
+    sim_mu_str = LaunchConfiguration('sim_mu').perform(context).strip()
     teleop = bridge_params['kb_teleop']
     use_sim_time = bridge_params['use_sim_time']
     map_yaml_path_str = LaunchConfiguration('map_yaml_path').perform(context)
@@ -179,24 +183,34 @@ def launch_setup(context, *args, **kwargs):
     except ValueError:
         sim_map_name = map_yaml_path.parent.parent.name
 
+    bridge_overrides = {
+        'use_sim_time': False,  # Always use real time for the bridge node
+        'use_sim_time_bridge': use_sim_time, # Whether to internally use and publish sim time
+        'map_path': str(map_yaml_path.with_suffix('')),
+        'sim_map_name': sim_map_name,
+        'oracle_mode': oracle_mode,
+        'realistic_sim': realistic_sim,
+        'num_agent': num_agent,
+        'sx': sx,
+        'sy': sy,
+        'stheta': stheta,
+        'sx1': sx1,
+        'sy1': sy1,
+        'stheta1': stheta1,
+    }
+    if realistic_sim:
+        # Override SIM/sim.yaml's ideal lidar_noise_std (0.01) with ORIN1 realistic default
+        bridge_overrides['lidar_noise_std'] = 0.015
+    if sim_seed_str:
+        bridge_overrides['sim_seed'] = int(sim_seed_str)
+    if sim_mu_str:
+        bridge_overrides['sim_mu'] = float(sim_mu_str)
+
     bridge_node = Node(
         package='f1tenth_gym_ros',
         executable='gym_bridge',
         name='bridge',
-        parameters=[config, {
-            'use_sim_time': False,  # Always use real time for the bridge node
-            'use_sim_time_bridge': use_sim_time, # Whether to internally use and publish sim time
-            'map_path': str(map_yaml_path.with_suffix('')),
-            'sim_map_name': sim_map_name,
-            'oracle_mode': oracle_mode,
-            'num_agent': num_agent,
-            'sx': sx,
-            'sy': sy,
-            'stheta': stheta,
-            'sx1': sx1,
-            'sy1': sy1,
-            'stheta1': stheta1,
-            }], 
+        parameters=[config, bridge_overrides], 
     )
     foxglove_host = LaunchConfiguration('foxglove_host')
     foxglove_port = LaunchConfiguration('foxglove_port')
@@ -390,11 +404,14 @@ def launch_setup(context, *args, **kwargs):
     if has_opp:
         opp_speed_scale_str = LaunchConfiguration('opp_speed_scale').perform(context).strip()
         opp_traj_type_str = LaunchConfiguration('opp_traj_type').perform(context).strip()
+        opp_avoid_str = LaunchConfiguration('opp_avoid_obstacles').perform(context).strip().lower()
         opp_cfg = dict(config_dict.get('opp_driver', {}).get('ros__parameters', {}))
         if opp_speed_scale_str:
             opp_cfg['speed_scale'] = float(opp_speed_scale_str)
         if opp_traj_type_str:
             opp_cfg['traj_type'] = opp_traj_type_str
+        if opp_avoid_str:
+            opp_cfg['opp_avoid_obstacles'] = opp_avoid_str in ('true', '1')
         opp_params = [opp_cfg] if opp_cfg else [config]
         ld.add_action(opp_robot_publisher)
         ld.add_action(
@@ -460,6 +477,26 @@ def generate_launch_description():
             'oracle',
             default_value='false',
             description='Independent oracle mode: publish Gym ground-truth obstacles to /perception/fake_obstacles'
+        ),
+        DeclareLaunchArgument(
+            'realistic',
+            default_value='false',
+            description='Enable ORIN1-calibrated realistic Sim2Real profile (delay, slew, LiDAR noise/dropout, AMCL jitter, friction)'
+        ),
+        DeclareLaunchArgument(
+            'sim_seed',
+            default_value='',
+            description='Optional RNG seed override for deterministic or domain-randomized simulation'
+        ),
+        DeclareLaunchArgument(
+            'sim_mu',
+            default_value='',
+            description='Optional tire friction coefficient override (e.g. 0.55 slick to 0.90 high grip; default 0.70 when realistic:=true)'
+        ),
+        DeclareLaunchArgument(
+            'opp_avoid_obstacles',
+            default_value='true',
+            description='Enable reactive /opp_scan obstacle avoidance in opp_driver'
         ),
         OpaqueFunction(function=launch_setup)
     ])

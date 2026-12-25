@@ -20,6 +20,8 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
+import collections
+import math
 import pathlib
 import sys
 import time
@@ -191,7 +193,8 @@ class GymBridge(Node):
         self.declare_parameter('opp_drive_topic', 'opp_drive')
         self.declare_parameter('lidar_enabled', True)
         self.declare_parameter('lidar_base_link_to_lidar_tf', [0.275, 0.0, 0.0])
-        self.declare_parameter('lidar_noise_std', 0.01)
+        self.declare_parameter('lidar_noise_std', -1.0)
+        self.declare_parameter('lidar_dropout_prob', -1.0)
         self.declare_parameter('scan_num_beams', 1080)
         self.declare_parameter('scan_range_min', 0.0)
         self.declare_parameter('scan_range_max', 30.0)
@@ -200,6 +203,14 @@ class GymBridge(Node):
         self.declare_parameter('map_path', 'ifac_roboracer')
         self.declare_parameter('sim_map_name', '')
         self.declare_parameter('oracle_mode', False)
+        self.declare_parameter('realistic_sim', False)
+        self.declare_parameter('sim_seed', 12345)
+        self.declare_parameter('sim_mu', -1.0)
+        self.declare_parameter('drive_delay_ms', -1.0)
+        self.declare_parameter('steer_slew_rate', -1.0)
+        self.declare_parameter('odom_pos_noise_std', -1.0)
+        self.declare_parameter('odom_yaw_noise_std', -1.0)
+        self.declare_parameter('odom_noise_tau_s', 0.25)
         self.declare_parameter('map_img_ext', '.png')
         self.declare_parameter('num_agent', 1)
         self.declare_parameter('sx', 0.0)
@@ -233,6 +244,57 @@ class GymBridge(Node):
             self.vehicle_params = get_f1fifth_vehicle_parameters()
         else:
             raise ValueError('vehicle_params should be either f1tenth, fullscale, or f1fifth.')
+
+        self.realistic_sim = bool(self.get_parameter('realistic_sim').value)
+        sim_seed = int(self.get_parameter('sim_seed').value)
+        self.sim_seed = sim_seed
+        self.realistic_rng = np.random.default_rng(sim_seed + 1000)
+
+        sim_mu_param = float(self.get_parameter('sim_mu').value)
+        if sim_mu_param > 0.0:
+            effective_mu = sim_mu_param
+        elif self.realistic_sim:
+            effective_mu = 0.70
+        else:
+            effective_mu = float(self.vehicle_params.mu)
+        if not math.isclose(effective_mu, float(self.vehicle_params.mu), rel_tol=1e-9, abs_tol=1e-9):
+            self.vehicle_params = self.vehicle_params.with_updates(mu=effective_mu)
+
+        drive_delay_param = float(self.get_parameter('drive_delay_ms').value)
+        self.drive_delay_ms = (
+            drive_delay_param
+            if drive_delay_param >= 0.0
+            else (40.0 if self.realistic_sim else 0.0)
+        )
+        steer_slew_param = float(self.get_parameter('steer_slew_rate').value)
+        self.steer_slew_rate = (
+            steer_slew_param
+            if steer_slew_param >= 0.0
+            else (2.8 if self.realistic_sim else 0.0)
+        )
+        lidar_dropout_param = float(self.get_parameter('lidar_dropout_prob').value)
+        self.lidar_dropout_prob = float(
+            np.clip(
+                lidar_dropout_param
+                if lidar_dropout_param >= 0.0
+                else (0.02 if self.realistic_sim else 0.0),
+                0.0,
+                1.0,
+            )
+        )
+        odom_pos_param = float(self.get_parameter('odom_pos_noise_std').value)
+        self.odom_pos_noise_std = (
+            odom_pos_param
+            if odom_pos_param >= 0.0
+            else (0.025 if self.realistic_sim else 0.0)
+        )
+        odom_yaw_param = float(self.get_parameter('odom_yaw_noise_std').value)
+        self.odom_yaw_noise_std = (
+            odom_yaw_param
+            if odom_yaw_param >= 0.0
+            else (0.015 if self.realistic_sim else 0.0)
+        )
+        self.odom_noise_tau_s = max(1e-3, float(self.get_parameter('odom_noise_tau_s').value))
 
         scale = self.get_parameter('scale').value
         self.map_scale = float(scale)
@@ -272,7 +334,12 @@ class GymBridge(Node):
                 scan_num_beams = int(scan_num_beams)
             else:
                 raise ValueError('scan_num_beams must be an integer.')
-        lidar_noise_std = self.get_parameter('lidar_noise_std').value
+        lidar_noise_param = float(self.get_parameter('lidar_noise_std').value)
+        lidar_noise_std = (
+            lidar_noise_param
+            if lidar_noise_param >= 0.0
+            else (0.015 if self.realistic_sim else 0.01)
+        )
         lidar_base_link_to_lidar_tf = self.get_parameter(
             'lidar_base_link_to_lidar_tf'
         ).value
@@ -299,9 +366,17 @@ class GymBridge(Node):
             LoopCounterMode.FRENET_BASED if has_reference_line else LoopCounterMode.TOGGLE
         )
         compute_frenet = has_reference_line
+        self.sim_dt = 0.01
+        self.drive_delay_steps = max(
+            0, int(round(self.drive_delay_ms / (self.sim_dt * 1000.0)))
+        )
+        self.ego_cmd_queue = collections.deque([(0.0, 0.0)] * self.drive_delay_steps)
+        self.ego_applied_steer = 0.0
+        self._odom_noise_state = np.zeros(3, dtype=np.float64)
+
         simulation_cfg = SimulationConfig(
-            timestep=0.01,
-            integrator_timestep=0.01,
+            timestep=self.sim_dt,
+            integrator_timestep=self.sim_dt,
             integrator=IntegratorType.RK4,
             dynamics_model=DynamicModel.ST,
             loop_counter=loop_counter,
@@ -322,6 +397,7 @@ class GymBridge(Node):
         reset_cfg = ResetConfig(strategy=ResetStrategy.MAP_RANDOM_STATIC)
 
         env_config = EnvConfig(
+            seed=sim_seed,
             map_name=loaded_map,
             map_scale=scale,
             params=self.vehicle_params,
@@ -335,10 +411,20 @@ class GymBridge(Node):
         )
         self.env = F110Env(config=env_config, render_mode=None)
 
+        if self.realistic_sim or sim_mu_param > 0.0 or self.drive_delay_ms > 0.0 or self.lidar_dropout_prob > 0.0:
+            self.get_logger().info(
+                f"Sim2Real profile active: realistic={self.realistic_sim}, seed={sim_seed}, "
+                f"mu={self.vehicle_params.mu:.3f}, drive_delay_ms={self.drive_delay_ms:.1f} "
+                f"({self.drive_delay_steps} steps), steer_slew_rate={self.steer_slew_rate:.2f} rad/s, "
+                f"lidar_noise_std={lidar_noise_std:.4f} m, lidar_dropout_prob={self.lidar_dropout_prob:.3f}, "
+                f"odom_noise=({self.odom_pos_noise_std:.3f} m, {self.odom_yaw_noise_std:.3f} rad)"
+            )
+
         sx = self.get_parameter('sx').value
         sy = self.get_parameter('sy').value
         stheta = self.get_parameter('stheta').value
         self.ego_pose = [sx, sy, stheta]
+        self.ego_pub_pose = [sx, sy, stheta]
         self.ego_speed = [0.0, 0.0, 0.0]
         self.ego_requested_speed = 0.0
         self.ego_steer = 0.0
@@ -402,6 +488,7 @@ class GymBridge(Node):
         # publishers
         self.ego_scan_pub = self.create_publisher(LaserScan, ego_scan_topic, 10)
         self.ego_odom_pub = self.create_publisher(Odometry, ego_odom_topic, 10)
+        self.ego_gt_odom_pub = self.create_publisher(Odometry, '/sim/ego_gt_odom', 10)
         self.ego_collision_pub = self.create_publisher(Bool, '/sim/ego_collision', 10)
         self.ego_collision_source_pub = self.create_publisher(String, '/sim/collision_source', 10)
         self.oracle_pub = None
@@ -562,12 +649,45 @@ class GymBridge(Node):
         rqz = pose_msg.pose.pose.orientation.z
         rqw = pose_msg.pose.pose.orientation.w
         rtheta = Rotation.from_quat([rqx, rqy, rqz, rqw]).as_euler('xyz')[2]
+        self._reset_realistic_state()
         if self.has_opp:
             opp_pose = [self.opp_pose[0], self.opp_pose[1], self.opp_pose[2]]
             self.env.reset(options={"poses": np.array([[rx, ry, rtheta], opp_pose])})
         else:
             self.env.reset(options={"poses": np.array([[rx, ry, rtheta]])})
         self._update_sim_state()
+
+    def _reset_realistic_state(self):
+        self.ego_requested_speed = 0.0
+        self.ego_steer = 0.0
+        self.ego_applied_steer = 0.0
+        self.ego_cmd_queue = collections.deque([(0.0, 0.0)] * self.drive_delay_steps)
+        self._odom_noise_state[:] = 0.0
+
+    def _step_ego_actuator(self):
+        cmd_steer = float(self.ego_steer)
+        cmd_speed = float(self.ego_requested_speed)
+        if self.drive_delay_steps > 0:
+            self.ego_cmd_queue.append((cmd_steer, cmd_speed))
+            delayed_steer, delayed_speed = self.ego_cmd_queue.popleft()
+        else:
+            delayed_steer, delayed_speed = cmd_steer, cmd_speed
+
+        if self.steer_slew_rate > 0.0:
+            max_delta = self.steer_slew_rate * self.sim_dt
+            delta = float(np.clip(delayed_steer - self.ego_applied_steer, -max_delta, max_delta))
+            applied_steer = float(
+                np.clip(
+                    self.ego_applied_steer + delta,
+                    self.vehicle_params.s_min,
+                    self.vehicle_params.s_max,
+                )
+            )
+        else:
+            applied_steer = delayed_steer
+
+        self.ego_applied_steer = applied_steer
+        return applied_steer, delayed_speed
 
     def opp_reset_callback(self, pose_msg):
         if self.sim_paused:
@@ -603,16 +723,17 @@ class GymBridge(Node):
         self._refresh_virtual_actors()
         if self.sim_paused:
             return  # Skip stepping the sim if paused
-        
+
+        ego_steer_cmd, ego_speed_cmd = self._step_ego_actuator()
         if not self.has_opp:
             _, _, self.done, _, _ = self.env.step(
-                np.array([[self.ego_steer, self.ego_requested_speed]])
+                np.array([[ego_steer_cmd, ego_speed_cmd]])
             )
         else:
             _, _, self.done, _, _ = self.env.step(
                 np.array(
                     [
-                        [self.ego_steer, self.ego_requested_speed],
+                        [ego_steer_cmd, ego_speed_cmd],
                         [self.opp_steer, self.opp_requested_speed],
                     ]
                 )
@@ -754,10 +875,42 @@ class GymBridge(Node):
         poses = sim_state.poses
         std_state = sim_state.standard_state
 
-        self.ego_scan = list(scans[0])
+        ego_scan = np.asarray(scans[0], dtype=np.float64)
+        if self.lidar_dropout_prob > 0.0:
+            drop_mask = self.realistic_rng.random(ego_scan.shape[0]) < self.lidar_dropout_prob
+            if np.any(drop_mask):
+                ego_scan = ego_scan.copy()
+                ego_scan[drop_mask] = float('inf')
+        self.ego_scan = ego_scan.tolist()
+
         self.ego_pose[0] = float(poses[0, 0])
         self.ego_pose[1] = float(poses[0, 1])
         self.ego_pose[2] = float(poses[0, 2])
+        if self.odom_pos_noise_std > 0.0 or self.odom_yaw_noise_std > 0.0:
+            alpha = math.exp(-self.sim_dt / self.odom_noise_tau_s)
+            corr_scale = math.sqrt(0.85 * max(0.0, 1.0 - alpha * alpha))
+            white_scale = math.sqrt(0.15)
+            sigmas = np.array(
+                [self.odom_pos_noise_std, self.odom_pos_noise_std, self.odom_yaw_noise_std],
+                dtype=np.float64,
+            )
+            self._odom_noise_state = (
+                alpha * self._odom_noise_state
+                + corr_scale * sigmas * self.realistic_rng.standard_normal(3)
+            )
+            total_noise = (
+                self._odom_noise_state
+                + white_scale * sigmas * self.realistic_rng.standard_normal(3)
+            )
+            max_bound = 3.5 * sigmas
+            total_noise = np.clip(total_noise, -max_bound, max_bound)
+            self.ego_pub_pose = [
+                self.ego_pose[0] + float(total_noise[0]),
+                self.ego_pose[1] + float(total_noise[1]),
+                self.ego_pose[2] + float(total_noise[2]),
+            ]
+        else:
+            self.ego_pub_pose = [self.ego_pose[0], self.ego_pose[1], self.ego_pose[2]]
         ego_speed = float(std_state[0, 3])
         ego_beta = float(std_state[0, 6])
         self.ego_speed[0] = float(ego_speed * np.cos(ego_beta))
@@ -785,9 +938,9 @@ class GymBridge(Node):
         ego_odom.header.stamp = ts
         ego_odom.header.frame_id = 'map'
         ego_odom.child_frame_id = self.ego_namespace + '/base_link'
-        ego_odom.pose.pose.position.x = self.ego_pose[0]
-        ego_odom.pose.pose.position.y = self.ego_pose[1]
-        ego_quat = Rotation.from_euler('xyz', [0., 0., self.ego_pose[2]]).as_quat()
+        ego_odom.pose.pose.position.x = self.ego_pub_pose[0]
+        ego_odom.pose.pose.position.y = self.ego_pub_pose[1]
+        ego_quat = Rotation.from_euler('xyz', [0., 0., self.ego_pub_pose[2]]).as_quat()
         ego_odom.pose.pose.orientation.x = ego_quat[0]
         ego_odom.pose.pose.orientation.y = ego_quat[1]
         ego_odom.pose.pose.orientation.z = ego_quat[2]
@@ -796,6 +949,22 @@ class GymBridge(Node):
         ego_odom.twist.twist.linear.y = self.ego_speed[1]
         ego_odom.twist.twist.angular.z = self.ego_speed[2]
         self.ego_odom_pub.publish(ego_odom)
+
+        ego_gt_odom = Odometry()
+        ego_gt_odom.header.stamp = ts
+        ego_gt_odom.header.frame_id = 'map'
+        ego_gt_odom.child_frame_id = self.ego_namespace + '/base_link'
+        ego_gt_odom.pose.pose.position.x = self.ego_pose[0]
+        ego_gt_odom.pose.pose.position.y = self.ego_pose[1]
+        ego_gt_quat = Rotation.from_euler('xyz', [0., 0., self.ego_pose[2]]).as_quat()
+        ego_gt_odom.pose.pose.orientation.x = ego_gt_quat[0]
+        ego_gt_odom.pose.pose.orientation.y = ego_gt_quat[1]
+        ego_gt_odom.pose.pose.orientation.z = ego_gt_quat[2]
+        ego_gt_odom.pose.pose.orientation.w = ego_gt_quat[3]
+        ego_gt_odom.twist.twist.linear.x = self.ego_speed[0]
+        ego_gt_odom.twist.twist.linear.y = self.ego_speed[1]
+        ego_gt_odom.twist.twist.angular.z = self.ego_speed[2]
+        self.ego_gt_odom_pub.publish(ego_gt_odom)
 
         if self.has_opp:
             opp_odom = Odometry()
@@ -818,10 +987,10 @@ class GymBridge(Node):
 
     def _publish_transforms(self, ts):
         ego_t = Transform()
-        ego_t.translation.x = self.ego_pose[0]
-        ego_t.translation.y = self.ego_pose[1]
+        ego_t.translation.x = self.ego_pub_pose[0]
+        ego_t.translation.y = self.ego_pub_pose[1]
         ego_t.translation.z = 0.0
-        ego_quat = Rotation.from_euler('xyz', [0.0, 0.0, self.ego_pose[2]]).as_quat()
+        ego_quat = Rotation.from_euler('xyz', [0.0, 0.0, self.ego_pub_pose[2]]).as_quat()
         ego_t.rotation.x = ego_quat[0]
         ego_t.rotation.y = ego_quat[1]
         ego_t.rotation.z = ego_quat[2]
@@ -854,7 +1023,7 @@ class GymBridge(Node):
 
     def _publish_wheel_transforms(self, ts):
         ego_wheel_ts = TransformStamped()
-        ego_wheel_quat = Rotation.from_euler('xyz', [0., 0., self.ego_steer]).as_quat()
+        ego_wheel_quat = Rotation.from_euler('xyz', [0., 0., self.ego_applied_steer]).as_quat()
         ego_wheel_ts.transform.rotation.x = ego_wheel_quat[0]
         ego_wheel_ts.transform.rotation.y = ego_wheel_quat[1]
         ego_wheel_ts.transform.rotation.z = ego_wheel_quat[2]

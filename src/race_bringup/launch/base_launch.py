@@ -77,6 +77,26 @@ def generate_launch_description():
         default_value='false',
         description='Independent oracle mode: publish Gym ground-truth obstacles to /perception/fake_obstacles'
     )
+    realistic_arg = DeclareLaunchArgument(
+        'realistic',
+        default_value='false',
+        description='Enable ORIN1-calibrated realistic Sim2Real profile (delay, slew, LiDAR noise/dropout, AMCL jitter, friction)'
+    )
+    sim_seed_arg = DeclareLaunchArgument(
+        'sim_seed',
+        default_value='',
+        description='Optional RNG seed override for deterministic or domain-randomized simulation'
+    )
+    sim_mu_arg = DeclareLaunchArgument(
+        'sim_mu',
+        default_value='',
+        description='Optional tire friction coefficient override (e.g. 0.55 slick to 0.90 high grip; default 0.70 when realistic:=true)'
+    )
+    opp_avoid_obstacles_arg = DeclareLaunchArgument(
+        'opp_avoid_obstacles',
+        default_value='true',
+        description='Enable reactive /opp_scan obstacle avoidance in opp_driver'
+    )
     localize_arg = DeclareLaunchArgument(
         'localize',
         default_value='true',
@@ -126,9 +146,13 @@ def generate_launch_description():
                     'num_agent': LaunchConfiguration('num_agent'),
                     'opp_speed_scale': LaunchConfiguration('opp_speed_scale'),
                     'opp_traj_type': LaunchConfiguration('opp_traj_type'),
+                    'opp_avoid_obstacles': LaunchConfiguration('opp_avoid_obstacles'),
                     'ego_start_s': LaunchConfiguration('ego_start_s'),
                     'opp_start_s': LaunchConfiguration('opp_start_s'),
                     'oracle': LaunchConfiguration('oracle'),
+                    'realistic': LaunchConfiguration('realistic'),
+                    'sim_seed': LaunchConfiguration('sim_seed'),
+                    'sim_mu': LaunchConfiguration('sim_mu'),
                 }.items()
             )
         )
@@ -289,6 +313,10 @@ def generate_launch_description():
         ego_start_s_arg,
         opp_start_s_arg,
         oracle_arg,
+        realistic_arg,
+        sim_seed_arg,
+        sim_mu_arg,
+        opp_avoid_obstacles_arg,
         sim_group,
         physical_group,
         global_parameters_node,
