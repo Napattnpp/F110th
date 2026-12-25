@@ -261,6 +261,13 @@ eval_h2h: ## Headless 4-mode H2H & Solo scorecard (0-100%): make eval_h2h [MAP=i
 	else \
 		docker compose exec -T -e DISPLAY= -u $(USER) $(SERVICE) python3 scripts/benchmarks/eval_h2h_scorecard.py --map $(or $(MAP),ifac_roboracer) $(if $(TRAJ),--traj $(TRAJ),) $(if $(CELLS),--cells $(CELLS),) $(if $(CASES),--fuzz-cases $(CASES),); \
 	fi
+
+eval_shootout: ## Sim2Real multi-track competition shootout: make eval_shootout [ALGOS=MAP,MPPI] [MAPS=ifac_roboracer,track4] [PROFILES=clean,realistic] [MODES=solo_endurance,static_qual,h2h] [MU=0.70]
+	@if [ -f /opt/ros/humble/setup.bash ]; then \
+		python3 scripts/benchmarks/eval_sim2real_shootout.py $(if $(ALGOS),--algos $(ALGOS),) $(if $(MAPS),--maps $(MAPS),) $(if $(PROFILES),--profiles $(PROFILES),) $(if $(MODES),--modes $(MODES),) $(if $(MU),--sim-mu $(MU),) $(if $(SOLO_LAPS),--solo-laps $(SOLO_LAPS),) $(if $(QUAL_LAPS),--qual-laps $(QUAL_LAPS),) $(if $(CASES),--fuzz-cases $(CASES),); \
+	else \
+		docker compose exec -T -e DISPLAY= -u $(USER) $(SERVICE) python3 scripts/benchmarks/eval_sim2real_shootout.py $(if $(ALGOS),--algos $(ALGOS),) $(if $(MAPS),--maps $(MAPS),) $(if $(PROFILES),--profiles $(PROFILES),) $(if $(MODES),--modes $(MODES),) $(if $(MU),--sim-mu $(MU),) $(if $(SOLO_LAPS),--solo-laps $(SOLO_LAPS),) $(if $(QUAL_LAPS),--qual-laps $(QUAL_LAPS),) $(if $(CASES),--fuzz-cases $(CASES),); \
+	fi
 latency_check: ## Measure live end-to-end transport latency and node loop rates: make latency_check [DURATION=30]
 	@echo "Profiling live system latency & loop rates..."
 	@if [ -f /.dockerenv ] || [ "$$(uname -s)" = "Linux" ]; then \
