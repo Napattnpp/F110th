@@ -35,6 +35,15 @@ OPP_SPEED="${5:-}"
 TRAJ_INPUT="${6:-minimum_curvature}"
 ORACLE_MODE="${7:-false}"
 RACE_MODE_INPUT="${8:-h2h}"
+CTRL_ALGO="${9:-LATTICE}"
+if [ -n "${10:-}" ]; then
+    REALISTIC_MODE="${10}"
+elif [ "${SIM_MODE}" = "true" ]; then
+    REALISTIC_MODE="true"
+else
+    REALISTIC_MODE="false"
+fi
+SIM_MU="${11:-0.70}"
 case "$(echo "$RACE_MODE_INPUT" | tr '[:upper:]' '[:lower:]')" in
     qual|qualifying) RACE_LAUNCH="qualifying_launch.py" ;;
     tt|timetrials|time_trials) RACE_LAUNCH="timetrials_launch.py" ;;
@@ -91,22 +100,29 @@ tmux split-window -v -t "${SESSION_NAME}:1.1" -c "${REPO_ROOT}"
 tmux split-window -v -t "${SESSION_NAME}:1.3" -c "${REPO_ROOT}"
 
 # Pre-populate Pane 1 (Top-Left): Base Bringup
-tmux send-keys -t "${SESSION_NAME}:1.1" "# 1. Base Bringup (Sensors, Localization, ${TRAJ_TYPE}, oracle=${ORACLE_MODE})" C-m
 if [ "${SIM_MODE}" = "true" ]; then
+    tmux send-keys -t "${SESSION_NAME}:1.1" "# 1. Base Bringup (Sensors, Localization, ${TRAJ_TYPE}, oracle=${ORACLE_MODE}, realistic=${REALISTIC_MODE}, mu=${SIM_MU})" C-m
     BASE_CMD="ros2 launch race_bringup base_launch.py sim:=true map_name:=${MAP_NAME} trajectory_type:=${TRAJ_TYPE} num_agent:=${NUM_AGENT} oracle:=${ORACLE_MODE}"
     [ -n "${OPP_TRAJ}" ] && BASE_CMD="${BASE_CMD} opp_traj_type:=${OPP_TRAJ}"
     [ -n "${OPP_SPEED}" ] && BASE_CMD="${BASE_CMD} opp_speed_scale:=${OPP_SPEED}"
+    if [ "${REALISTIC_MODE}" = "true" ]; then
+        BASE_CMD="${BASE_CMD} realistic:=true"
+        [ -n "${SIM_MU}" ] && BASE_CMD="${BASE_CMD} sim_mu:=${SIM_MU}"
+    else
+        BASE_CMD="${BASE_CMD} realistic:=false"
+    fi
     tmux send-keys -t "${SESSION_NAME}:1.1" "${BASE_CMD}"
 else
+    tmux send-keys -t "${SESSION_NAME}:1.1" "# 1. Base Bringup (Sensors, Localization, ${TRAJ_TYPE}, oracle=${ORACLE_MODE})" C-m
     tmux send-keys -t "${SESSION_NAME}:1.1" "ros2 launch race_bringup base_launch.py sim:=${SIM_MODE} map_name:=${MAP_NAME} trajectory_type:=${TRAJ_TYPE}"
 fi
 
 # Pre-populate Pane 3 (Top-Right): Race Mode (head_to_head / qualifying / timetrials)
-tmux send-keys -t "${SESSION_NAME}:1.3" "# 2. Race Controller & Planner (${RACE_LAUNCH}, oracle=${ORACLE_MODE})" C-m
+tmux send-keys -t "${SESSION_NAME}:1.3" "# 2. Race Controller & Planner (${RACE_LAUNCH}, ctrl=${CTRL_ALGO}, oracle=${ORACLE_MODE})" C-m
 if [ "${RACE_LAUNCH}" = "timetrials_launch.py" ]; then
-    tmux send-keys -t "${SESSION_NAME}:1.3" "ros2 launch race_bringup timetrials_launch.py sim:=${SIM_MODE}"
+    tmux send-keys -t "${SESSION_NAME}:1.3" "ros2 launch race_bringup timetrials_launch.py sim:=${SIM_MODE} ctrl_algo:=${CTRL_ALGO}"
 else
-    tmux send-keys -t "${SESSION_NAME}:1.3" "ros2 launch race_bringup ${RACE_LAUNCH} sim:=${SIM_MODE} oracle:=${ORACLE_MODE}"
+    tmux send-keys -t "${SESSION_NAME}:1.3" "ros2 launch race_bringup ${RACE_LAUNCH} sim:=${SIM_MODE} oracle:=${ORACLE_MODE} ctrl_algo:=${CTRL_ALGO}"
 fi
 
 # Pre-populate Pane 2 (Bottom-Left): Foxglove Bridge
