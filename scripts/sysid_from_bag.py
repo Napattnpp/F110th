@@ -343,6 +343,72 @@ class ResidualMLP482:
                 p -= lr * mh / (np.sqrt(vh) + eps)
 
 
+def _evaluate_pacejka_metrics(
+    vx: np.ndarray,
+    vy: np.ndarray,
+    omega: np.ndarray,
+    delta: np.ndarray,
+    params_prior: Dict[str, float],
+    params_fitted: Dict[str, float],
+    m: float,
+    iz: float,
+    lf: float,
+    lr: float,
+    ts: float,
+) -> Dict[str, object]:
+    """Evaluate 1-step & 10-step open-loop RMSE before vs. after SysID on a validation dataset."""
+    if len(vx) > 20:
+        sos = butter(2, 0.05, output="sos")
+        vx_f = sosfiltfilt(sos, vx)
+        vy_f = sosfiltfilt(sos, vy)
+        om_f = sosfiltfilt(sos, omega)
+        de_f = sosfiltfilt(sos, delta)
+    else:
+        vx_f, vy_f, om_f, de_f = vx.copy(), vy.copy(), omega.copy(), delta.copy()
+
+    va = np.where(vx_f[:-1] > 1.0)[0]
+    if len(va) < 15:
+        return {"val_samples": int(len(va)), "fidelity_gate_pass": False, "note": "Insufficient active samples (<15)"}
+
+    vy_p0, om_p0 = bicycle_step(vx_f[va], vy_f[va], om_f[va], de_f[va], params_prior, m, iz, lf, lr, ts)
+    vy_p1, om_p1 = bicycle_step(vx_f[va], vy_f[va], om_f[va], de_f[va], params_fitted, m, iz, lf, lr, ts)
+    vy_rmse_before = float(np.sqrt(np.mean((vy_f[va + 1] - vy_p0) ** 2)))
+    vy_rmse_after = float(np.sqrt(np.mean((vy_f[va + 1] - vy_p1) ** 2)))
+    om_rmse_before = float(np.sqrt(np.mean((om_f[va + 1] - om_p0) ** 2)))
+    om_rmse_after = float(np.sqrt(np.mean((om_f[va + 1] - om_p1) ** 2)))
+
+    ol_errs_before, ol_errs_after = [], []
+    for start in va[::10]:
+        if start + 10 >= len(vx_f):
+            continue
+        vy_b, om_b = vy_f[start], om_f[start]
+        vy_a, om_a = vy_f[start], om_f[start]
+        for step in range(10):
+            k = start + step
+            vy_b, om_b = [x[0] for x in bicycle_step(np.array([vx_f[k]]), np.array([vy_b]), np.array([om_b]), np.array([de_f[k]]), params_prior, m, iz, lf, lr, ts)]
+            vy_a, om_a = [x[0] for x in bicycle_step(np.array([vx_f[k]]), np.array([vy_a]), np.array([om_a]), np.array([de_f[k]]), params_fitted, m, iz, lf, lr, ts)]
+        ol_errs_before.append((om_f[start + 10] - om_b) ** 2)
+        ol_errs_after.append((om_f[start + 10] - om_a) ** 2)
+
+    ol_before = float(np.sqrt(np.mean(ol_errs_before))) if ol_errs_before else 0.0
+    ol_after = float(np.sqrt(np.mean(ol_errs_after))) if ol_errs_after else 0.0
+    gate_pass = bool(
+        (om_rmse_after < 0.15)
+        and (vy_rmse_after < 0.10)
+        and (ol_after < ol_before)
+    )
+    return {
+        "val_samples": int(len(va)),
+        "one_step_vy_rmse_before": round(vy_rmse_before, 5),
+        "one_step_vy_rmse_after": round(vy_rmse_after, 5),
+        "one_step_omega_rmse_before": round(om_rmse_before, 5),
+        "one_step_omega_rmse_after": round(om_rmse_after, 5),
+        "open_loop_10step_omega_rmse_before": round(ol_before, 5),
+        "open_loop_10step_omega_rmse_after": round(ol_after, 5),
+        "fidelity_gate_pass": gate_pass,
+    }
+
+
 def run_dikici_pacejka_sysid(
     vx: np.ndarray,
     vy: np.ndarray,
@@ -354,6 +420,7 @@ def run_dikici_pacejka_sysid(
     lr: float,
     ts: float = 0.02,
     n_iters: int = 6,
+    use_full_train: bool = False,
 ) -> Tuple[Dict[str, float], Dict[str, float]]:
     """Run Dikici et al. iterative residual-MLP + virtual steady-state Pacejka fit."""
     # Zero-phase low-pass filter (Sec. III-C, butter(2, 0.05) + sosfiltfilt)
@@ -377,8 +444,11 @@ def run_dikici_pacejka_sysid(
         return p, {"note": "Short bag fallback (<40 active samples)"}
 
     idx_v = np.where(valid)[0]
-    split = int(0.8 * len(idx_v))
-    tr, va = idx_v[:split], idx_v[split:]
+    if use_full_train:
+        tr, va = idx_v, idx_v
+    else:
+        split = int(0.8 * len(idx_v))
+        tr, va = idx_v[:split], idx_v[split:]
 
     # Symmetry augmentation on training set (Sec. III-C)
     vx_tr = np.concatenate([vx_f[tr], vx_f[tr]])
@@ -427,7 +497,7 @@ def run_dikici_pacejka_sysid(
                 continue
             af = dk - math.atan((vy_s + lf * om_s) / vx_sweep)
             ar = -math.atan((vy_s - lr * om_s) / vx_sweep)
-            if abs(af) <= 0.15 and abs(ar) <= 0.13:
+            if abs(af) <= 0.18 and abs(ar) <= 0.16:
                 fyr = (m * lf / L) * vx_sweep * om_s
                 fyf = (m * lr / L) * (vx_sweep * om_s / max(math.cos(dk), 0.5))
                 af_list.append(af)
@@ -444,15 +514,39 @@ def run_dikici_pacejka_sysid(
             res_f = least_squares(
                 lambda q: pacejka_fy(af_arr, q[0], q[1], q[2]) - fyf_arr,
                 x0=[params["Bf"], params["Cf"], params["Df"]],
-                bounds=([1.5, 0.8, 0.35 * (lr / L) * m * 9.81], [20.0, 2.4, 1.35 * (lr / L) * m * 9.81]),
+                bounds=([3.5, 1.15, 0.35 * (lr / L) * m * 9.81], [18.0, 2.2, 1.25 * (lr / L) * m * 9.81]),
             )
             res_r = least_squares(
                 lambda q: pacejka_fy(ar_arr, q[0], q[1], q[2]) - fyr_arr,
                 x0=[params["Br"], params["Cr"], params["Dr"]],
-                bounds=([1.5, 0.8, 0.35 * (lf / L) * m * 9.81], [20.0, 2.4, 1.35 * (lf / L) * m * 9.81]),
+                bounds=([3.5, 1.15, 0.35 * (lf / L) * m * 9.81], [18.0, 2.2, 1.25 * (lf / L) * m * 9.81]),
             )
             params["Bf"], params["Cf"], params["Df"] = [float(x) for x in res_f.x]
             params["Br"], params["Cr"], params["Dr"] = [float(x) for x in res_r.x]
+
+    # Stage 2: Direct dynamic bicycle least-squares polish on the training transitions
+    # using the Dikici virtual-ramp solution as warm-start (prevents MLP extrapolation bias
+    # on dynamic trajectories while keeping physical Pacejka bounds).
+    def _dyn_residual(q: np.ndarray) -> np.ndarray:
+        cand = {
+            "Bf": float(q[0]), "Cf": float(q[1]), "Df": float(q[2]),
+            "Br": float(q[3]), "Cr": float(q[4]), "Dr": float(q[5]),
+        }
+        vy_h, om_h = bicycle_step(vx_tr, vy_tr, om_tr, de_tr, cand, m, iz, lf, lr, ts)
+        # Weight vy and omega residuals comparably (~1:0.25 ratio by typical scale)
+        return np.concatenate([(vy_tr_n - vy_h) / 0.1, (om_tr_n - om_h) / 0.4])
+
+    lb = [3.5, 1.15, 0.35 * (lr / L) * m * 9.81, 3.5, 1.15, 0.35 * (lf / L) * m * 9.81]
+    ub = [18.0, 2.2, 1.25 * (lr / L) * m * 9.81, 18.0, 2.2, 1.25 * (lf / L) * m * 9.81]
+    x0 = np.clip(
+        [params["Bf"], params["Cf"], params["Df"], params["Br"], params["Cr"], params["Dr"]],
+        [v + 1e-6 for v in lb],
+        [v - 1e-6 for v in ub],
+    )
+    res_dyn = least_squares(_dyn_residual, x0=x0, bounds=(lb, ub), loss="soft_l1", max_nfev=80)
+    params["Bf"], params["Cf"], params["Df"], params["Br"], params["Cr"], params["Dr"] = [
+        float(x) for x in res_dyn.x
+    ]
 
     # Post-fit validation RMSE on hold-out
     vy_p1, om_p1 = bicycle_step(vx_f[va], vy_f[va], om_f[va], de_f[va], params, m, iz, lf, lr, ts)
@@ -528,8 +622,31 @@ def recommend_preset(mu_eff: float) -> str:
     return "GRIPPY"
 
 
+def _extract_resampled_bag_signals(bag_dir: str, lag_s: float = 0.0, ts: float = 0.02):
+    bag_data = load_ros2_bag(bag_dir)
+    drive_topic, drive_msgs = _pick_first_nonempty(bag_data, ["/drive", "/vesc/high_level/ackermann_cmd_mux/input/nav_1"])
+    odom_topic, odom_msgs = _pick_first_nonempty(bag_data, ["/car_state/odom", "/ego_racecar/odom", "/odom"])
+    if not drive_msgs or not odom_msgs:
+        raise RuntimeError(f"Bag {bag_dir} missing required drive ({drive_topic}) or odom ({odom_topic}) messages.")
+    t_drive = np.array([m[0] for m in drive_msgs], dtype=np.float64)
+    delta_cmd = np.array([m[2].drive.steering_angle for m in drive_msgs], dtype=np.float64)
+    t_odom = np.array([m[0] for m in odom_msgs], dtype=np.float64)
+    vx_meas = np.array([m[2].twist.twist.linear.x for m in odom_msgs], dtype=np.float64)
+    vy_meas = np.array([m[2].twist.twist.linear.y for m in odom_msgs], dtype=np.float64)
+    omega_meas = np.array([m[2].twist.twist.angular.z for m in odom_msgs], dtype=np.float64)
+    t0 = max(float(t_drive[0]), float(t_odom[0]))
+    t1 = min(float(t_drive[-1]), float(t_odom[-1]))
+    grid = np.arange(t0, t1, ts)
+    return (
+        np.interp(grid, t_odom, vx_meas),
+        np.interp(grid, t_odom, vy_meas),
+        np.interp(grid, t_odom, omega_meas),
+        np.interp(grid - lag_s, t_drive, delta_cmd),
+    )
+
+
 def _run_synthetic_self_test(out_dir: str, wheelbase: float, m: float, iz: float) -> int:
-    """Generate a synthetic 30s bag with known mu=0.58 and 40ms lag, verify recovery."""
+    """Generate separate synthetic train + unseen validation bags (mu=0.58, 40ms lag) and verify fidelity gate."""
     ts = 0.02
     n = 1500
     t = np.arange(n) * ts
@@ -541,25 +658,34 @@ def _run_synthetic_self_test(out_dir: str, wheelbase: float, m: float, iz: float
         "Bf": 7.5, "Cf": 1.5, "Df": (lr / L) * true_mu * m * 9.81,
         "Br": 7.5, "Cr": 1.5, "Dr": (lf / L) * true_mu * m * 9.81,
     }
-    vx = 3.2 + 0.8 * np.sin(0.5 * t)
-    delta_cmd = 0.22 * np.sin(1.1 * t) + 0.08 * np.sin(2.7 * t)
-    # Apply 40ms (2-step) delay to physical steering response
-    delta_delayed = np.roll(delta_cmd, 2)
-    delta_delayed[:2] = 0.0
+    prior_p = {
+        "Bf": 6.0, "Cf": 1.45, "Df": (lr / L) * 0.72 * m * 9.81,
+        "Br": 6.0, "Cr": 1.45, "Dr": (lf / L) * 0.72 * m * 9.81,
+    }
 
-    vy = np.zeros(n)
-    omega = np.zeros(n)
-    rng = np.random.default_rng(7)
-    for k in range(n - 1):
-        vy_n, om_n = bicycle_step(
-            np.array([vx[k]]), np.array([vy[k]]), np.array([omega[k]]), np.array([delta_delayed[k]]),
-            true_p, m, iz, lf, lr, ts,
-        )
-        vy[k + 1] = vy_n[0] + rng.normal(0.0, 0.004)
-        omega[k + 1] = om_n[0] + rng.normal(0.0, 0.015)
+    def _sim_bag(seed: int, freq1: float, freq2: float):
+        vx = 3.2 + 0.8 * np.sin(0.5 * t)
+        delta_cmd = 0.24 * np.sin(freq1 * t) + 0.09 * np.sin(freq2 * t)
+        delta_delayed = np.roll(delta_cmd, 2)
+        delta_delayed[:2] = 0.0
+        vy = np.zeros(n)
+        omega = np.zeros(n)
+        rng = np.random.default_rng(seed)
+        for k in range(n - 1):
+            vy_n, om_n = bicycle_step(
+                np.array([vx[k]]), np.array([vy[k]]), np.array([omega[k]]), np.array([delta_delayed[k]]),
+                true_p, m, iz, lf, lr, ts,
+            )
+            vy[k + 1] = vy_n[0] + rng.normal(0.0, 0.004)
+            omega[k + 1] = om_n[0] + rng.normal(0.0, 0.015)
+        return vx, vy, omega, delta_cmd, delta_delayed
 
-    delay_info = estimate_soteria_delay(t, delta_cmd, vx, t, vx, omega, t - 0.012)
-    fitted, metrics = run_dikici_pacejka_sysid(vx, vy, omega, delta_delayed, m, iz, lf, lr, ts=ts, n_iters=6)
+    vx_tr, vy_tr, om_tr, dcmd_tr, ddel_tr = _sim_bag(seed=7, freq1=1.1, freq2=2.7)
+    vx_va, vy_va, om_va, _, ddel_va = _sim_bag(seed=99, freq1=0.85, freq2=2.1)
+
+    delay_info = estimate_soteria_delay(t, dcmd_tr, vx_tr, t, vx_tr, om_tr, t - 0.012)
+    fitted, metrics = run_dikici_pacejka_sysid(vx_tr, vy_tr, om_tr, ddel_tr, m, iz, lf, lr, ts=ts, n_iters=6, use_full_train=True)
+    val_fidelity = _evaluate_pacejka_metrics(vx_va, vy_va, om_va, ddel_va, prior_p, fitted, m, iz, lf, lr, ts)
     os.makedirs(out_dir, exist_ok=True)
     lut_path = os.path.join(out_dir, "ORIN1_sysid_pacejka_lookup_table.csv")
     export_pacejka_lut_csv(lut_path, fitted, m, iz, lf, lr)
@@ -571,19 +697,24 @@ def _run_synthetic_self_test(out_dir: str, wheelbase: float, m: float, iz: float
         "fitted": fitted,
         "recommended_preset": preset,
         "delay": delay_info,
-        "metrics": metrics,
+        "train_metrics": metrics,
+        "val_bag_fidelity": val_fidelity,
         "lut_csv": lut_path,
     }, indent=2))
+    gate_str = "PASS" if val_fidelity["fidelity_gate_pass"] else "FAIL"
+    print(f"\nSIM-VS-REAL FIDELITY GATE: {gate_str}")
     assert abs(fitted["mu_eff"] - true_mu) < 0.08, f"mu_eff error too large: {fitted['mu_eff']} vs {true_mu}"
     assert preset == "SLIPPERY", f"Expected SLIPPERY preset, got {preset}"
+    assert val_fidelity["fidelity_gate_pass"], f"Unseen val_bag_fidelity gate failed: {val_fidelity}"
     assert os.path.exists(lut_path) and os.path.getsize(lut_path) > 1000
-    print("[PASS] Synthetic SysID self-test verified!")
+    print("[PASS] Synthetic SysID + unseen val-bag fidelity gate verified!")
     return 0
 
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="Day-1 ROS 2 Bag SysID Fitter (Dikici Pacejka + Soteria Delay)")
-    ap.add_argument("bag_dir", nargs="?", help="Path to ROS 2 bag directory")
+    ap.add_argument("bag_dir", nargs="?", help="Path to ROS 2 training bag directory")
+    ap.add_argument("--val-bag", default="", help="Optional unseen ROS 2 validation bag for hold-out Sim-vs-Real fidelity gate")
     ap.add_argument("--out-dir", default="out/sysid", help="Output directory for LUT CSV, YAML, and JSON report")
     ap.add_argument("--wheelbase", type=float, default=0.300, help="Vehicle wheelbase [m] (ORIN1=0.300)")
     ap.add_argument("--mass", type=float, default=3.47, help="Vehicle mass [kg]")
@@ -639,7 +770,19 @@ def main() -> int:
 
     lf = args.wheelbase * 0.52
     lr = args.wheelbase - lf
-    fitted, metrics = run_dikici_pacejka_sysid(vx_g, vy_g, om_g, de_g, args.mass, args.iz, lf, lr, ts=ts, n_iters=6)
+    L = lf + lr
+    has_val_bag = bool(args.val_bag and os.path.exists(args.val_bag))
+    fitted, metrics = run_dikici_pacejka_sysid(
+        vx_g, vy_g, om_g, de_g, args.mass, args.iz, lf, lr, ts=ts, n_iters=6, use_full_train=has_val_bag
+    )
+    val_bag_fidelity = None
+    if has_val_bag:
+        prior_p = {
+            "Bf": 6.0, "Cf": 1.45, "Df": (lr / L) * 0.72 * args.mass * 9.81,
+            "Br": 6.0, "Cr": 1.45, "Dr": (lf / L) * 0.72 * args.mass * 9.81,
+        }
+        vx_v, vy_v, om_v, de_v = _extract_resampled_bag_signals(args.val_bag, lag_s=lag_s, ts=ts)
+        val_bag_fidelity = _evaluate_pacejka_metrics(vx_v, vy_v, om_v, de_v, prior_p, fitted, args.mass, args.iz, lf, lr, ts)
     preset = recommend_preset(fitted["mu_eff"])
 
     os.makedirs(args.out_dir, exist_ok=True)
@@ -663,12 +806,14 @@ def main() -> int:
 
     report = {
         "bag_dir": args.bag_dir,
+        "val_bag": args.val_bag or None,
         "topics": {"drive": drive_topic, "odom": odom_topic},
         "vehicle": {"wheelbase": args.wheelbase, "mass": args.mass, "iz": args.iz},
         "soteria_delay": delay_info,
         "vesc_calibration": vesc_info,
         "pacejka_fit": fitted,
         "validation_metrics": metrics,
+        "val_bag_fidelity": val_bag_fidelity,
         "recommended_sim_preset": preset,
         "outputs": {"lut_csv": lut_path, "yaml_snippet": yaml_path},
     }
@@ -677,6 +822,9 @@ def main() -> int:
         json.dump(report, f, indent=2)
 
     print(json.dumps(report, indent=2))
+    if val_bag_fidelity is not None:
+        gate_str = "PASS" if val_bag_fidelity.get("fidelity_gate_pass") else "FAIL"
+        print(f"\nSIM-VS-REAL FIDELITY GATE: {gate_str}")
     if delay_info["soteria_cliff_warning"]:
         print(
             f"[WARNING] Total delay {delay_info['recommended_t_delay_s']*1e3:.1f} ms exceeds Soteria 50 ms cliff!",
