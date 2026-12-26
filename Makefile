@@ -8,7 +8,7 @@ ORIGINAL_XAUTHORITY := $(XAUTHORITY)
 -include .env
 export
 
-.PHONY: help setup bootstrap configure build up attach stop clean push prune tuner optimize start_line benchmark monitor profile init_map finish_map clean_map clean_web map_status map_pipeline hardware_check network_check latency_check record sysid evaluate pf_benchmark diagnose verify_h2h fuzz_h2h eval_h2h
+.PHONY: help setup bootstrap configure build up attach stop clean push prune tuner optimize start_line benchmark monitor profile init_map finish_map clean_map clean_web map_status map_pipeline hardware_check network_check preflight latency_check record sysid evaluate pf_benchmark diagnose verify_h2h fuzz_h2h eval_h2h
 
 ifneq ($(wildcard /.dockerenv),)
     PYTHON := python3
@@ -80,6 +80,13 @@ hardware_check: ## Run non-destructive audit of VESC, LiDAR, IMU, joystick, cloc
 
 network_check: ## Audit Jetson & pitlane network, Wi-Fi latency, sysctl UDP buffers, and DDS isolation
 	@bash scripts/setup/check-network.sh $(CAR_HOSTNAME)
+
+preflight: ## Run ORIN1/sim pre-flight hardware, config, Numba JIT, and live ROS 2 check: make preflight [MODE=live|offline] [IMU_TEST=true] [DURATION=5.0]
+	@if [ -f /opt/ros/humble/setup.bash ]; then \
+		bash -c "source /opt/ros/humble/setup.bash && source out/install/setup.bash 2>/dev/null || true; python3 scripts/setup/preflight_check.py --mode '$(or $(MODE),live)'$(if $(DURATION), --duration '$(DURATION)',)$(if $(filter true 1 TRUE,$(IMU_TEST)), --imu-sign-test,)"; \
+	else \
+		docker compose exec -T -e DISPLAY= -u $(USER) $(SERVICE) bash -c "source /opt/ros/humble/setup.bash && source out/install/setup.bash 2>/dev/null || true; python3 scripts/setup/preflight_check.py --mode '$(or $(MODE),live)'$(if $(DURATION), --duration '$(DURATION)',)$(if $(filter true 1 TRUE,$(IMU_TEST)), --imu-sign-test,)"; \
+	fi
 
 bootstrap: ## Validate system dependencies and initialize .env and python virtual environment
 	@bash scripts/setup/bootstrap.sh
@@ -312,10 +319,10 @@ record: ## Safe whitelisted rosbag logging without CPU/IO drop: make record [NAM
 		docker compose exec -e CYCLONEDDS_URI="file:///etc/cyclonedds.xml" -it $(SERVICE) ros2 bag record -o "$$BAG_DIR" $$TOPICS --compression-mode file --compression-format zstd --max-cache-size 67108864; \
 	fi
 
-sysid: ## Run Day-1 ROS 2 bag SysID fitter (Pacejka LUT + Soteria delay): make sysid BAG=assets/bags/sysid_run1 [OUT=out/sysid]
-	@[ -n "$(BAG)" ] || (echo "[!] Error: BAG argument required (e.g. make sysid BAG=assets/bags/sysid_run1 [OUT=out/sysid])"; exit 1)
+sysid: ## Run Day-1 ROS 2 bag SysID fitter (Pacejka LUT + Soteria delay): make sysid BAG=assets/bags/sysid_run1 [VAL_BAG=assets/bags/sysid_val1] [OUT=out/sysid]
+	@[ -n "$(BAG)" ] || (echo "[!] Error: BAG argument required (e.g. make sysid BAG=assets/bags/sysid_run1 [VAL_BAG=assets/bags/sysid_val1] [OUT=out/sysid])"; exit 1)
 	@if [ -f /opt/ros/humble/setup.bash ]; then \
-		bash -c "source /opt/ros/humble/setup.bash && source out/install/setup.bash 2>/dev/null || true; python3 scripts/sysid_from_bag.py '$(BAG)' --out-dir '$(or $(OUT),out/sysid)'"; \
+		bash -c "source /opt/ros/humble/setup.bash && source out/install/setup.bash 2>/dev/null || true; python3 scripts/sysid_from_bag.py '$(BAG)' --out-dir '$(or $(OUT),out/sysid)'$(if $(VAL_BAG), --val-bag '$(VAL_BAG)',)"; \
 	else \
-		docker compose exec -T -e DISPLAY= -u $(USER) $(SERVICE) bash -c "source /opt/ros/humble/setup.bash && source out/install/setup.bash 2>/dev/null || true; python3 scripts/sysid_from_bag.py '$(BAG)' --out-dir '$(or $(OUT),out/sysid)'"; \
+		docker compose exec -T -e DISPLAY= -u $(USER) $(SERVICE) bash -c "source /opt/ros/humble/setup.bash && source out/install/setup.bash 2>/dev/null || true; python3 scripts/sysid_from_bag.py '$(BAG)' --out-dir '$(or $(OUT),out/sysid)'$(if $(VAL_BAG), --val-bag '$(VAL_BAG)',)"; \
 	fi
