@@ -1,7 +1,7 @@
 particle_filter:
   ros__parameters:
     # AutoDRIVE 3D RoboRacer SynPF (perturbed arc kinematics + CPU CDDT ray-casting)
-    angle_step: 18
+    angle_step: 9
     max_particles: 2500
     squash_factor: 2.2
 
@@ -16,10 +16,10 @@ particle_filter:
     laser_offset_x: 0.2733
     laser_offset_y: 0.0
 
-    # Motion model (SynPF arc kinematics)
+    # Motion model (SynPF arc kinematics — wider longitudinal dispersion for 3D wheel slip)
     motion_model: 'arc'
-    motion_dispersion_x: 0.05
-    motion_dispersion_y: 0.025
+    motion_dispersion_x: 0.12
+    motion_dispersion_y: 0.04
     motion_dispersion_theta: 0.20
 
     # CPU RangeLibc backend (no CUDA required in general container)

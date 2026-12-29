@@ -147,7 +147,9 @@ class AutoDriveF110thAdapter(Node):
         self.declare_parameter('k_ff', 0.025)
         self.declare_parameter('k_p', 0.045)
         self.declare_parameter('k_i', 0.012)
-        self.declare_parameter('k_brake', 0.18)
+        self.declare_parameter('k_brake', 0.32)
+        self.declare_parameter('max_phys_accel', 4.5)
+        self.declare_parameter('max_phys_decel', 6.5)
         self.declare_parameter('max_throttle', 0.25)
         self.declare_parameter('min_throttle', -0.60)
         self.declare_parameter('cmd_timeout_s', 0.5)
@@ -186,6 +188,8 @@ class AutoDriveF110thAdapter(Node):
         self.k_p = float(self.get_parameter('k_p').value)
         self.k_i = float(self.get_parameter('k_i').value)
         self.k_brake = float(self.get_parameter('k_brake').value)
+        self.max_phys_accel = float(self.get_parameter('max_phys_accel').value)
+        self.max_phys_decel = float(self.get_parameter('max_phys_decel').value)
         self.max_throttle = float(self.get_parameter('max_throttle').value)
         self.min_throttle = float(self.get_parameter('min_throttle').value)
         self.cmd_timeout_s = float(self.get_parameter('cmd_timeout_s').value)
@@ -300,6 +304,7 @@ class AutoDriveF110thAdapter(Node):
         self._prev_avg_enc: Optional[float] = None
         self._prev_enc_time: Optional[float] = None
         self._enc_speed: float = 0.0
+        self._enc_slip_active: bool = False
         self._sim_speed: float = 0.0
         self._sim_speed_received: bool = False
 
@@ -629,11 +634,28 @@ class AutoDriveF110thAdapter(Node):
                 if abs(d_theta) < 50.0:
                     ds = d_theta * self.wheel_radius * (1.0 + self.stress_enc_scale_bias if self.stress_enable else 1.0)
                     raw_speed = _clamp(ds / dt, -15.0, 15.0)
-                    self._enc_speed = 0.6 * self._enc_speed + 0.4 * raw_speed
-                    self._odom_x += ds * math.cos(self._odom_yaw)
-                    self._odom_y += ds * math.sin(self._odom_yaw)
+                    # Slip-compensated odometry (SRC-128 / ERR-LOC-03):
+                    # Bound wheel-encoder velocity slew by physical traction limits so launch wheel-spin
+                    # and braking lockup cannot catapult EKF/SynPF ahead of the vehicle.
+                    dv = raw_speed - self._enc_speed
+                    max_up = self.max_phys_accel * dt
+                    max_dn = self.max_phys_decel * dt
+                    if dv > max_up:
+                        filt_speed = self._enc_speed + max_up
+                        self._enc_slip_active = True
+                    elif dv < -max_dn:
+                        filt_speed = self._enc_speed - max_dn
+                        self._enc_slip_active = True
+                    else:
+                        filt_speed = 0.5 * self._enc_speed + 0.5 * raw_speed
+                        self._enc_slip_active = False
+                    self._enc_speed = filt_speed
+                    ds_eff = self._enc_speed * dt
+                    self._odom_x += ds_eff * math.cos(self._odom_yaw)
+                    self._odom_y += ds_eff * math.sin(self._odom_yaw)
                 else:
                     self._enc_speed = 0.0
+                    self._enc_slip_active = False
                     self._speed_integral = 0.0
                 self._prev_avg_enc = avg_enc
                 self._prev_enc_time = now
@@ -673,8 +695,9 @@ class AutoDriveF110thAdapter(Node):
             0.0, 0.0, 0.0, 0.0, 1e6, 0.0,
             0.0, 0.0, 0.0, 0.0, 0.0, 0.05,
         ]
+        vx_cov = 0.50 if self._enc_slip_active else 0.02
         odom.twist.covariance = [
-            0.02, 0.0, 0.0, 0.0, 0.0, 0.0,
+            vx_cov, 0.0, 0.0, 0.0, 0.0, 0.0,
             0.0, 0.02, 0.0, 0.0, 0.0, 0.0,
             0.0, 0.0, 1e6, 0.0, 0.0, 0.0,
             0.0, 0.0, 0.0, 1e6, 0.0, 0.0,
@@ -790,7 +813,7 @@ class AutoDriveF110thAdapter(Node):
         if abs(self._target_speed) < 1e-3 and abs(v_meas) < 0.05:
             self._speed_integral = 0.0
             throttle_cmd = 0.0
-        elif self._target_speed < v_meas - 0.25:
+        elif self._target_speed < v_meas - 0.15:
             # Crisp deceleration for LATTICE / LiDARCBFShield braking commands
             self._speed_integral = 0.0
             throttle_cmd = _clamp(self.k_brake * err, self.min_throttle, self.max_throttle)
