@@ -27,11 +27,14 @@ from rclpy.qos import (
 )
 
 from ackermann_msgs.msg import AckermannDriveStamped
-from geometry_msgs.msg import Point, TransformStamped
+from f110_msgs.msg import WpntArray
+from geometry_msgs.msg import Point, PoseWithCovarianceStamped, TransformStamped
 from nav_msgs.msg import Odometry
 from sensor_msgs.msg import Imu, JointState, LaserScan
 from std_msgs.msg import Bool, Float32, Int32, String
 from tf2_ros import StaticTransformBroadcaster, TransformBroadcaster
+import json
+import numpy as np
 
 
 def _clamp(val: float, lo: float, hi: float) -> float:
@@ -42,6 +45,93 @@ def _yaw_from_quat(x: float, y: float, z: float, w: float) -> float:
     siny_cosp = 2.0 * (w * z + x * y)
     cosy_cosp = 1.0 - 2.0 * (y * y + z * z)
     return math.atan2(siny_cosp, cosy_cosp)
+
+
+def _raycast_obb_into_ranges(
+    ranges: np.ndarray,
+    beam_cos: np.ndarray,
+    beam_sin: np.ndarray,
+    lx: float,
+    ly: float,
+    lyaw: float,
+    cx: float,
+    cy: float,
+    cyaw: float,
+    half_l: float,
+    half_w: float,
+    r_min: float,
+    r_max: float,
+) -> float:
+    """Intersect 2D LiDAR rays with an oriented bounding box (OBB) in map frame.
+
+    Mutates ``ranges`` in-place with ``min(ranges, hit_t)`` for valid hits while
+    preserving REP-117 ``+inf`` on unobstructed beams. Returns the minimum
+    Euclidean distance from the laser origin to the OBB boundary (0.0 if inside).
+    """
+    # Transform laser origin into OBB local frame
+    dx = lx - cx
+    dy = ly - cy
+    c_o = math.cos(cyaw)
+    s_o = math.sin(cyaw)
+    ox = dx * c_o + dy * s_o
+    oy = -dx * s_o + dy * c_o
+
+    # Closest point distance from laser origin to OBB (for fast culling & collision)
+    clamped_x = max(-half_l, min(half_l, ox))
+    clamped_y = max(-half_w, min(half_w, oy))
+    dist_to_obb = math.hypot(ox - clamped_x, oy - clamped_y)
+    if dist_to_obb > r_max:
+        return dist_to_obb
+
+    # Rotate unit ray directions from laser frame -> map frame -> OBB local frame
+    d_yaw = lyaw - cyaw
+    c_d = math.cos(d_yaw)
+    s_d = math.sin(d_yaw)
+    rx = beam_cos * c_d - beam_sin * s_d
+    ry = beam_cos * s_d + beam_sin * c_d
+
+    # Vectorized slab intersection against [-half_l, half_l] x [-half_w, half_w]
+    eps = 1e-9
+    with np.errstate(divide='ignore', invalid='ignore'):
+        inv_rx = np.where(np.abs(rx) > eps, 1.0 / rx, np.inf)
+        inv_ry = np.where(np.abs(ry) > eps, 1.0 / ry, np.inf)
+
+        tx1 = (-half_l - ox) * inv_rx
+        tx2 = (half_l - ox) * inv_rx
+        tmin_x = np.minimum(tx1, tx2)
+        tmax_x = np.maximum(tx1, tx2)
+        parallel_x = np.abs(rx) <= eps
+        if abs(ox) > half_l:
+            tmin_x = np.where(parallel_x, np.inf, tmin_x)
+            tmax_x = np.where(parallel_x, -np.inf, tmax_x)
+        else:
+            tmin_x = np.where(parallel_x, -np.inf, tmin_x)
+            tmax_x = np.where(parallel_x, np.inf, tmax_x)
+
+        ty1 = (-half_w - oy) * inv_ry
+        ty2 = (half_w - oy) * inv_ry
+        tmin_y = np.minimum(ty1, ty2)
+        tmax_y = np.maximum(ty1, ty2)
+        parallel_y = np.abs(ry) <= eps
+        if abs(oy) > half_w:
+            tmin_y = np.where(parallel_y, np.inf, tmin_y)
+            tmax_y = np.where(parallel_y, -np.inf, tmax_y)
+        else:
+            tmin_y = np.where(parallel_y, -np.inf, tmin_y)
+            tmax_y = np.where(parallel_y, np.inf, tmax_y)
+
+    t_enter = np.maximum(tmin_x, tmin_y)
+    t_exit = np.minimum(tmax_x, tmax_y)
+    hit_mask = (t_exit >= np.maximum(t_enter, 0.0)) & (t_enter >= r_min) & (t_enter <= r_max)
+    if np.any(hit_mask):
+        cur = ranges[hit_mask]
+        cand = t_enter[hit_mask]
+        # Replace only if closer (handles +inf naturally since cand < +inf is True)
+        better = np.isnan(cur) | (cand < cur)
+        if np.any(better):
+            idx = np.flatnonzero(hit_mask)[better]
+            ranges[idx] = cand[better]
+    return dist_to_obb
 
 
 class AutoDriveF110thAdapter(Node):
@@ -62,6 +152,14 @@ class AutoDriveF110thAdapter(Node):
         self.declare_parameter('control_rate_hz', 50.0)
         self.declare_parameter('use_sim_speed', False)
         self.declare_parameter('use_ground_truth_odom', False)
+        self.declare_parameter('auto_init_amcl', False)
+        self.declare_parameter('auto_init_amcl_delay_s', 1.5)
+        self.declare_parameter('virtual_obstacles_json', '')
+        self.declare_parameter('ghost_opponent_enable', False)
+        self.declare_parameter('ghost_opponent_speed_scale', 0.45)
+        self.declare_parameter('ghost_opponent_start_s', 8.0)
+        self.declare_parameter('ghost_opponent_length', 0.55)
+        self.declare_parameter('ghost_opponent_width', 0.30)
         self.declare_parameter('publish_static_tf', True)
         self.declare_parameter('publish_odom_tf', True)
         self.declare_parameter('publish_map_tf', True)
@@ -83,6 +181,41 @@ class AutoDriveF110thAdapter(Node):
         self.cmd_timeout_s = float(self.get_parameter('cmd_timeout_s').value)
         self.use_sim_speed = bool(self.get_parameter('use_sim_speed').value)
         self.use_ground_truth_odom = bool(self.get_parameter('use_ground_truth_odom').value)
+        self.auto_init_amcl = bool(self.get_parameter('auto_init_amcl').value)
+        self.auto_init_amcl_delay_s = float(self.get_parameter('auto_init_amcl_delay_s').value)
+        self.ghost_opponent_enable = bool(self.get_parameter('ghost_opponent_enable').value)
+        self.ghost_opponent_speed_scale = float(self.get_parameter('ghost_opponent_speed_scale').value)
+        self.ghost_opponent_start_s = float(self.get_parameter('ghost_opponent_start_s').value)
+        self.ghost_opponent_length = float(self.get_parameter('ghost_opponent_length').value)
+        self.ghost_opponent_width = float(self.get_parameter('ghost_opponent_width').value)
+        self._virtual_obstacles = []
+        raw_obs_json = str(self.get_parameter('virtual_obstacles_json').value or '').strip()
+        if raw_obs_json:
+            try:
+                if raw_obs_json.startswith('['):
+                    parsed = json.loads(raw_obs_json)
+                    if isinstance(parsed, list):
+                        for item in parsed:
+                            self._virtual_obstacles.append((
+                                float(item['x']),
+                                float(item['y']),
+                                float(item.get('yaw', 0.0)),
+                                0.5 * float(item.get('length', 0.50)),
+                                0.5 * float(item.get('width', 0.35)),
+                            ))
+                else:
+                    # Semicolon-separated YAML-safe spec: "x,y[,yaw[,length[,width]]];..."
+                    for token in raw_obs_json.split(';'):
+                        parts = [p.strip() for p in token.split(',') if p.strip()]
+                        if len(parts) >= 2:
+                            ox = float(parts[0])
+                            oy = float(parts[1])
+                            oyaw = float(parts[2]) if len(parts) >= 3 else 0.0
+                            ol = float(parts[3]) if len(parts) >= 4 else 0.50
+                            ow = float(parts[4]) if len(parts) >= 5 else 0.35
+                            self._virtual_obstacles.append((ox, oy, oyaw, 0.5 * ol, 0.5 * ow))
+            except Exception as exc:
+                self.get_logger().error(f'Failed to parse virtual_obstacles_json: {exc}')
         self.publish_static_tf = bool(self.get_parameter('publish_static_tf').value)
         self.publish_odom_tf = bool(self.get_parameter('publish_odom_tf').value)
         self.publish_map_tf = bool(self.get_parameter('publish_map_tf').value)
@@ -102,6 +235,10 @@ class AutoDriveF110thAdapter(Node):
 
         # Subscribers from F110th stack
         self.create_subscription(AckermannDriveStamped, '/drive', self._on_drive, 10)
+        if self.auto_init_amcl:
+            self.create_subscription(PoseWithCovarianceStamped, '/amcl_pose', self._on_amcl_pose, 10)
+        if self.ghost_opponent_enable:
+            self.create_subscription(WpntArray, '/global_waypoints', self._on_global_wpnts, 10)
 
         # Subscribers from AutoDRIVE bridge (always subscribe to speed, ips, collision_count)
         self.create_subscription(LaserScan, '/autodrive/roboracer_1/lidar', self._on_lidar, ad_qos)
@@ -124,6 +261,7 @@ class AutoDriveF110thAdapter(Node):
         self.gt_odom_pub = self.create_publisher(Odometry, '/ego_racecar/odom', 10)
         self.collision_pub = self.create_publisher(Bool, '/sim/ego_collision', 10)
         self.collision_src_pub = self.create_publisher(String, '/sim/collision_source', 10)
+        self.initialpose_pub = self.create_publisher(PoseWithCovarianceStamped, '/initialpose', 10)
 
         # TF broadcasters
         self.tf_broadcaster = TransformBroadcaster(self)
@@ -143,9 +281,12 @@ class AutoDriveF110thAdapter(Node):
         self._prev_enc_time: Optional[float] = None
         self._enc_speed: float = 0.0
         self._sim_speed: float = 0.0
+        self._sim_speed_received: bool = False
 
         self._imu_quat = (0.0, 0.0, 0.0, 1.0)
         self._imu_yaw_rate: float = 0.0
+        self._prev_imu_yaw: Optional[float] = None
+        self._prev_imu_time: Optional[float] = None
         self._ips_pos: Optional[tuple] = None
 
         # Dead-reckoned odometry pose
@@ -156,6 +297,26 @@ class AutoDriveF110thAdapter(Node):
         # Collision telemetry state
         self._last_collision_count: Optional[int] = None
         self._collision_until_sec: float = 0.0
+        self._collision_source: str = 'none'
+
+        # One-shot AMCL initialpose seed state (for localize:=true on any AutoDRIVE map)
+        self._start_time_sec: float = self._now_sec()
+        self._amcl_init_sent: bool = False
+        self._amcl_init_sent_sec: float = 0.0
+        self._amcl_pose_received: bool = False
+        self._imu_received: bool = False
+
+        # Cached LiDAR beam unit vectors for fast virtual obstacle ray-casting
+        self._beam_cache_key = None
+        self._beam_cos: Optional[np.ndarray] = None
+        self._beam_sin: Optional[np.ndarray] = None
+
+        # Moving ghost-opponent state along /global_waypoints
+        self._ghost_wpnts: List[tuple] = []  # (s, x, y, psi, vx)
+        self._ghost_track_len: float = 0.0
+        self._ghost_s: Optional[float] = None
+        self._ghost_last_t: Optional[float] = None
+        self._ghost_pose: Optional[tuple] = None  # (x, y, psi)
 
         rate_hz = float(self.get_parameter('control_rate_hz').value)
         self.create_timer(1.0 / max(1.0, rate_hz), self._control_loop)
@@ -214,7 +375,63 @@ class AutoDriveF110thAdapter(Node):
         self._target_steer_rad = float(msg.drive.steering_angle)
         self._last_drive_time = self._now_sec()
 
+    def _on_amcl_pose(self, _msg: PoseWithCovarianceStamped) -> None:
+        if not self._amcl_pose_received:
+            self._amcl_pose_received = True
+            self.get_logger().info('AMCL confirmed lock on /amcl_pose; releasing actuator hold.')
+
+    def _on_global_wpnts(self, msg: WpntArray) -> None:
+        if not msg.wpnts or self._ghost_wpnts:
+            return
+        self._ghost_wpnts = [
+            (float(w.s_m), float(w.x_m), float(w.y_m), float(w.psi_rad), float(w.vx_mps))
+            for w in msg.wpnts
+        ]
+        if len(self._ghost_wpnts) >= 2:
+            ds_end = math.hypot(
+                self._ghost_wpnts[0][1] - self._ghost_wpnts[-1][1],
+                self._ghost_wpnts[0][2] - self._ghost_wpnts[-1][2],
+            )
+            self._ghost_track_len = max(1.0, self._ghost_wpnts[-1][0] + ds_end)
+        else:
+            self._ghost_track_len = 1.0
+        if self._ips_pos is not None:
+            ego_idx = min(
+                range(len(self._ghost_wpnts)),
+                key=lambda i: math.hypot(
+                    self._ghost_wpnts[i][1] - self._ips_pos[0],
+                    self._ghost_wpnts[i][2] - self._ips_pos[1],
+                ),
+            )
+            ego_s = self._ghost_wpnts[ego_idx][0]
+            self._ghost_s = (ego_s + self.ghost_opponent_start_s) % self._ghost_track_len
+        else:
+            self._ghost_s = self.ghost_opponent_start_s % self._ghost_track_len
+        self._ghost_last_t = self._now_sec()
+        self.get_logger().info(
+            f'Ghost opponent initialized on {len(self._ghost_wpnts)} waypoints '
+            f'(L={self._ghost_track_len:.1f}m, s0={self._ghost_s:.1f}m, '
+            f'speed_scale={self.ghost_opponent_speed_scale:.2f})'
+        )
+
+    def _step_ghost_opponent(self, now: float) -> Optional[tuple]:
+        if not self.ghost_opponent_enable or not self._ghost_wpnts or self._ghost_s is None:
+            return None
+        dt = 0.0 if self._ghost_last_t is None else max(0.0, min(0.2, now - self._ghost_last_t))
+        self._ghost_last_t = now
+        # Binary-style / linear lookup of current waypoint by s
+        idx = min(
+            range(len(self._ghost_wpnts)),
+            key=lambda i: abs(self._ghost_wpnts[i][0] - self._ghost_s),
+        )
+        _, gx, gy, gpsi, gvx = self._ghost_wpnts[idx]
+        speed = max(0.5, gvx * self.ghost_opponent_speed_scale)
+        self._ghost_s = (self._ghost_s + speed * dt) % self._ghost_track_len
+        self._ghost_pose = (gx, gy, gpsi)
+        return self._ghost_pose
+
     def _on_lidar(self, msg: LaserScan) -> None:
+        now = self._now_sec()
         out = LaserScan()
         out.header.stamp = self.get_clock().now().to_msg()
         out.header.frame_id = self.scan_frame_id
@@ -227,19 +444,81 @@ class AutoDriveF110thAdapter(Node):
         r_max = float(msg.range_max) if (math.isfinite(msg.range_max) and msg.range_max > r_min) else 30.0
         out.range_min = r_min
         out.range_max = r_max
-        out.ranges = msg.ranges
+
+        ghost_pose = self._step_ghost_opponent(now)
+        need_inject = (bool(self._virtual_obstacles) or ghost_pose is not None) and (
+            self._ips_pos is not None
+        )
+        if need_inject and len(msg.ranges) > 0:
+            n = len(msg.ranges)
+            cache_key = (n, float(msg.angle_min), float(msg.angle_increment))
+            if self._beam_cache_key != cache_key:
+                angles = msg.angle_min + np.arange(n, dtype=np.float64) * msg.angle_increment
+                self._beam_cos = np.cos(angles)
+                self._beam_sin = np.sin(angles)
+                self._beam_cache_key = cache_key
+
+            ranges_np = np.asarray(msg.ranges, dtype=np.float64).copy()
+            yaw = _yaw_from_quat(*self._imu_quat)
+            lx = self._ips_pos[0] + 0.2733 * math.cos(yaw)
+            ly = self._ips_pos[1] + 0.2733 * math.sin(yaw)
+
+            for ox, oy, oyaw, hl, hw in self._virtual_obstacles:
+                d_obs = _raycast_obb_into_ranges(
+                    ranges_np, self._beam_cos, self._beam_sin,
+                    lx, ly, yaw, ox, oy, oyaw, hl, hw, r_min, r_max,
+                )
+                if d_obs < 0.20:
+                    self._collision_until_sec = max(self._collision_until_sec, now + 0.5)
+                    self._collision_source = 'virtual_obstacle'
+                    self._publish_collision_state(now)
+
+            if ghost_pose is not None:
+                gx, gy, gpsi = ghost_pose
+                d_ghost = _raycast_obb_into_ranges(
+                    ranges_np, self._beam_cos, self._beam_sin,
+                    lx, ly, yaw, gx, gy, gpsi,
+                    0.5 * self.ghost_opponent_length,
+                    0.5 * self.ghost_opponent_width,
+                    r_min, r_max,
+                )
+                if d_ghost < 0.22:
+                    self._collision_until_sec = max(self._collision_until_sec, now + 0.5)
+                    self._collision_source = 'ghost_opponent'
+                    self._publish_collision_state(now)
+
+            out.ranges = ranges_np.astype(np.float32).tolist()
+        else:
+            out.ranges = msg.ranges
         out.intensities = msg.intensities
         self.scan_pub.publish(out)
 
     def _on_imu(self, msg: Imu) -> None:
+        now = self._now_sec()
+        self._imu_received = True
         self._imu_quat = (
             float(msg.orientation.x),
             float(msg.orientation.y),
             float(msg.orientation.z),
             float(msg.orientation.w),
         )
-        self._imu_yaw_rate = float(msg.angular_velocity.z)
-        self._odom_yaw = _yaw_from_quat(*self._imu_quat)
+        new_yaw = _yaw_from_quat(*self._imu_quat)
+        raw_vyaw = float(msg.angular_velocity.z)
+        # In non-GT EKF mode (wall-clock), compute wall-clock yaw rate from IMU quaternion
+        # so EKF integrates exact yaw even when Unity runs < 1.0x real-time (e.g. 0.5x on macOS).
+        if not self.use_ground_truth_odom and self._prev_imu_yaw is not None and self._prev_imu_time is not None:
+            dt = now - self._prev_imu_time
+            if dt >= 0.005:
+                dyaw = math.atan2(math.sin(new_yaw - self._prev_imu_yaw), math.cos(new_yaw - self._prev_imu_yaw))
+                wall_vyaw = _clamp(dyaw / dt, -8.0, 8.0)
+                self._imu_yaw_rate = 0.5 * self._imu_yaw_rate + 0.5 * wall_vyaw
+                self._prev_imu_yaw = new_yaw
+                self._prev_imu_time = now
+        else:
+            self._imu_yaw_rate = raw_vyaw
+            self._prev_imu_yaw = new_yaw
+            self._prev_imu_time = now
+        self._odom_yaw = new_yaw
 
         out = Imu()
         out.header.stamp = self.get_clock().now().to_msg()
@@ -247,6 +526,8 @@ class AutoDriveF110thAdapter(Node):
         out.orientation = msg.orientation
         out.orientation_covariance = msg.orientation_covariance
         out.angular_velocity = msg.angular_velocity
+        if not self.use_ground_truth_odom:
+            out.angular_velocity.z = float(self._imu_yaw_rate)
         out.angular_velocity_covariance = msg.angular_velocity_covariance
         out.linear_acceleration = msg.linear_acceleration
         out.linear_acceleration_covariance = msg.linear_acceleration_covariance
@@ -255,6 +536,7 @@ class AutoDriveF110thAdapter(Node):
 
     def _on_sim_speed(self, msg: Float32) -> None:
         self._sim_speed = float(msg.data)
+        self._sim_speed_received = True
 
     def _on_ips(self, msg: Point) -> None:
         self._ips_pos = (float(msg.x), float(msg.y), float(msg.z))
@@ -265,6 +547,7 @@ class AutoDriveF110thAdapter(Node):
         now = self._now_sec()
         if self._last_collision_count is not None and cnt > self._last_collision_count:
             self._collision_until_sec = now + 0.5
+            self._collision_source = 'autodrive'
         self._last_collision_count = cnt
         self._publish_collision_state(now)
 
@@ -274,13 +557,12 @@ class AutoDriveF110thAdapter(Node):
         c_msg.data = colliding
         self.collision_pub.publish(c_msg)
         s_msg = String()
-        s_msg.data = 'autodrive' if colliding else 'none'
+        s_msg.data = self._collision_source if colliding else 'none'
         self.collision_src_pub.publish(s_msg)
 
     def _on_left_enc(self, msg: JointState) -> None:
         if msg.position:
             self._left_enc = float(msg.position[0])
-            self._update_encoder_odom()
 
     def _on_right_enc(self, msg: JointState) -> None:
         if msg.position:
@@ -294,12 +576,12 @@ class AutoDriveF110thAdapter(Node):
         avg_enc = 0.5 * (self._left_enc + self._right_enc)
         if self._prev_avg_enc is not None and self._prev_enc_time is not None:
             dt = now - self._prev_enc_time
-            if dt > 1e-4:
+            if dt >= 0.005:
                 d_theta = avg_enc - self._prev_avg_enc
                 # Guard against simulator reset jumps
                 if abs(d_theta) < 50.0:
                     ds = d_theta * self.wheel_radius
-                    raw_speed = ds / dt
+                    raw_speed = _clamp(ds / dt, -15.0, 15.0)
                     self._enc_speed = 0.6 * self._enc_speed + 0.4 * raw_speed
                     self._odom_x += ds * math.cos(self._odom_yaw)
                     self._odom_y += ds * math.sin(self._odom_yaw)
@@ -335,6 +617,23 @@ class AutoDriveF110thAdapter(Node):
         odom.pose.pose.orientation.w = self._imu_quat[3]
         odom.twist.twist.linear.x = speed
         odom.twist.twist.angular.z = self._imu_yaw_rate
+        # Non-zero diagonal covariances so robot_localization EKF fuses vx/vy cleanly
+        odom.pose.covariance = [
+            0.05, 0.0, 0.0, 0.0, 0.0, 0.0,
+            0.0, 0.05, 0.0, 0.0, 0.0, 0.0,
+            0.0, 0.0, 1e6, 0.0, 0.0, 0.0,
+            0.0, 0.0, 0.0, 1e6, 0.0, 0.0,
+            0.0, 0.0, 0.0, 0.0, 1e6, 0.0,
+            0.0, 0.0, 0.0, 0.0, 0.0, 0.05,
+        ]
+        odom.twist.covariance = [
+            0.02, 0.0, 0.0, 0.0, 0.0, 0.0,
+            0.0, 0.02, 0.0, 0.0, 0.0, 0.0,
+            0.0, 0.0, 1e6, 0.0, 0.0, 0.0,
+            0.0, 0.0, 0.0, 1e6, 0.0, 0.0,
+            0.0, 0.0, 0.0, 0.0, 1e6, 0.0,
+            0.0, 0.0, 0.0, 0.0, 0.0, 0.05,
+        ]
         self.odom_pub.publish(odom)
 
         if self.publish_odom_tf:
@@ -372,8 +671,54 @@ class AutoDriveF110thAdapter(Node):
         dt = 0.02 if self._last_ctrl_time is None else max(1e-3, min(0.1, now - self._last_ctrl_time))
         self._last_ctrl_time = now
 
-        if self._last_collision_count is not None:
+        if self._last_collision_count is not None or self._collision_until_sec > 0.0:
             self._publish_collision_state(now)
+
+        # Seed AMCL /initialpose until AMCL confirms lock on /amcl_pose (never touches IPS afterward)
+        if self.auto_init_amcl and not self._amcl_pose_received:
+            need_send = (
+                not self._amcl_init_sent
+                or (now - self._amcl_init_sent_sec) >= 0.8
+            )
+            amcl_ready = (
+                self.initialpose_pub.get_subscription_count() > 0
+                and (now - self._start_time_sec) >= self.auto_init_amcl_delay_s
+            )
+            if self._ips_pos is not None and self._imu_received and amcl_ready and need_send:
+                init_msg = PoseWithCovarianceStamped()
+                # stamp=0 tells Nav2 AMCL to use latest odom->base_link TF (avoids future extrapolation failure)
+                init_msg.header.stamp.sec = 0
+                init_msg.header.stamp.nanosec = 0
+                init_msg.header.frame_id = self.map_frame_id
+                init_msg.pose.pose.position.x = self._ips_pos[0]
+                init_msg.pose.pose.position.y = self._ips_pos[1]
+                init_msg.pose.pose.position.z = 0.0
+                init_msg.pose.pose.orientation.x = self._imu_quat[0]
+                init_msg.pose.pose.orientation.y = self._imu_quat[1]
+                init_msg.pose.pose.orientation.z = self._imu_quat[2]
+                init_msg.pose.pose.orientation.w = self._imu_quat[3]
+                init_msg.pose.covariance = [
+                    0.05, 0.0, 0.0, 0.0, 0.0, 0.0,
+                    0.0, 0.05, 0.0, 0.0, 0.0, 0.0,
+                    0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+                    0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+                    0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+                    0.0, 0.0, 0.0, 0.0, 0.0, 0.03,
+                ]
+                self.initialpose_pub.publish(init_msg)
+                self._amcl_init_sent = True
+                self._amcl_init_sent_sec = now
+                self.get_logger().info(
+                    f'Published AMCL /initialpose at '
+                    f'({self._ips_pos[0]:.2f}, {self._ips_pos[1]:.2f}, '
+                    f'yaw={_yaw_from_quat(*self._imu_quat):.3f} rad)'
+                )
+
+        # Hold actuators at 0 until AMCL confirms lock on /amcl_pose
+        if self.auto_init_amcl and not self._amcl_pose_received:
+            self._speed_integral = 0.0
+            self._publish_actuators(0.0, 0.0)
+            return
 
         # ADR-005 Fail-Fast watchdog: stop if /drive is stale or never received
         if self._last_drive_time is None or (now - self._last_drive_time) > self.cmd_timeout_s:
@@ -389,7 +734,9 @@ class AutoDriveF110thAdapter(Node):
         )
 
         # Speed control: braking override + feedforward + PI with anti-windup
-        v_meas = self._sim_speed if self.use_sim_speed else self._enc_speed
+        # Always use sim-time speed for Unity throttle PI (even in localize:=true where /odom uses
+        # wall-clock _enc_speed for EKF) so corner braking is unaffected by <1.0x Unity real-time factor.
+        v_meas = self._sim_speed if self._sim_speed_received else self._enc_speed
         err = self._target_speed - v_meas
         if abs(self._target_speed) < 1e-3 and abs(v_meas) < 0.05:
             self._speed_integral = 0.0

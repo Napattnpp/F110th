@@ -441,6 +441,118 @@ def _run_watchdog_only() -> int:
         rclpy.shutdown()
 
 
+def _run_virtual_obs_and_amcl_check() -> int:
+    """Verify virtual Q2 OBB ray-casting, REP-117 +inf preservation, /odom covariance, and AMCL /initialpose."""
+    import json
+    import numpy as np
+    from geometry_msgs.msg import PoseWithCovarianceStamped
+    from autodrive_f110th_adapter.adapter_node import AutoDriveF110thAdapter, _raycast_obb_into_ranges
+
+    # 1. Pure math check on _raycast_obb_into_ranges (1081 beams, +inf open corridor)
+    n = 1081
+    angles = np.linspace(-2.35619, 2.35619, n)
+    ranges = np.full(n, np.inf, dtype=np.float64)
+    # Place 0.50m x 0.35m Q2 box centered at x=2.25, y=0.0 -> front face at x=2.00m from laser at (0,0,0)
+    dist = _raycast_obb_into_ranges(
+        ranges, np.cos(angles), np.sin(angles),
+        0.0, 0.0, 0.0,
+        2.25, 0.0, 0.0, 0.25, 0.175,
+        0.06, 10.0,
+    )
+    center_hit = float(ranges[n // 2])
+    side_inf_preserved = bool(math.isinf(ranges[0]) and math.isinf(ranges[-1]))
+    math_ok = abs(center_hit - 2.0) < 0.02 and abs(dist - 2.0) < 0.02 and side_inf_preserved
+
+    # 2. Live node check: auto_init_amcl + /odom non-zero twist covariance + virtual box ray-cast
+    obs_spec = "2.5233,0.0,0.0,0.50,0.35"
+    remaps = [
+        "--ros-args",
+        "-r", "/autodrive/roboracer_1/lidar:=/_vo_test/lidar",
+        "-r", "/autodrive/roboracer_1/imu:=/_vo_test/imu",
+        "-r", "/autodrive/roboracer_1/ips:=/_vo_test/ips",
+        "-r", "/autodrive/roboracer_1/left_encoder:=/_vo_test/left_enc",
+        "-r", "/autodrive/roboracer_1/right_encoder:=/_vo_test/right_enc",
+        "-r", "/autodrive/roboracer_1/speed:=/_vo_test/speed",
+        "-r", "/autodrive/roboracer_1/collision_count:=/_vo_test/coll",
+        "-r", "/autodrive/roboracer_1/throttle_command:=/_vo_test/throttle",
+        "-r", "/autodrive/roboracer_1/steering_command:=/_vo_test/steering",
+        "-r", "/scan:=/_vo_test/scan",
+        "-r", "/odom:=/_vo_test/odom",
+        "-r", "/ego_racecar/odom:=/_vo_test/gt_odom",
+        "-r", "/imu/data_raw:=/_vo_test/imu_raw",
+        "-r", "/vesc/sensors/imu/raw:=/_vo_test/vesc_imu",
+        "-r", "/sim/ego_collision:=/_vo_test/ego_coll",
+        "-r", "/sim/collision_source:=/_vo_test/coll_src",
+        "-r", "/initialpose:=/_vo_test/initialpose",
+        "-p", "publish_static_tf:=false",
+        "-p", "publish_odom_tf:=false",
+        "-p", "use_ground_truth_odom:=false",
+        "-p", "auto_init_amcl:=true",
+        "-p", "auto_init_amcl_delay_s:=0.2",
+        "-p", f"virtual_obstacles_json:={obs_spec}",
+    ]
+    rclpy.init(args=remaps)
+    adapter = AutoDriveF110thAdapter()
+    probe = Node("autodrive_virtual_obs_probe")
+    ad_qos = _autodrive_qos()
+
+    lidar_pub = probe.create_publisher(LaserScan, "/_vo_test/lidar", ad_qos)
+    imu_pub = probe.create_publisher(Imu, "/_vo_test/imu", ad_qos)
+    ips_pub = probe.create_publisher(Point, "/_vo_test/ips", ad_qos)
+
+    got_scans: List[LaserScan] = []
+    got_odoms: List[Odometry] = []
+    got_inits: List[PoseWithCovarianceStamped] = []
+    probe.create_subscription(LaserScan, "/_vo_test/scan", lambda m: got_scans.append(m), 10)
+    probe.create_subscription(Odometry, "/_vo_test/odom", lambda m: got_odoms.append(m), 10)
+    probe.create_subscription(PoseWithCovarianceStamped, "/_vo_test/initialpose", lambda m: got_inits.append(m), 10)
+
+    executor = SingleThreadedExecutor()
+    executor.add_node(adapter)
+    executor.add_node(probe)
+    try:
+        t0 = time.monotonic()
+        while time.monotonic() - t0 < 0.6:
+            stamp = probe.get_clock().now().to_msg()
+            ips = Point()
+            ips.x, ips.y, ips.z = 0.0, 0.0, 0.0
+            ips_pub.publish(ips)
+            imu = Imu()
+            imu.header.stamp = stamp
+            imu.orientation.w = 1.0
+            imu_pub.publish(imu)
+            scan = LaserScan()
+            scan.header.stamp = stamp
+            scan.header.frame_id = "lidar"
+            scan.angle_min = -2.35619
+            scan.angle_max = 2.35619
+            scan.angle_increment = (2.35619 * 2.0) / 1080.0
+            scan.range_min = 0.06
+            scan.range_max = 10.0
+            scan.ranges = [float("inf")] * 1081
+            lidar_pub.publish(scan)
+            executor.spin_once(timeout_sec=0.02)
+
+        scan_ok = False
+        if got_scans:
+            r_last = got_scans[-1].ranges
+            # Laser is at x=+0.2733, box center at 2.5233 (half_l=0.25) -> front face at 2.2733 -> range=2.00m
+            scan_ok = abs(r_last[540] - 2.0) < 0.03 and math.isinf(r_last[0]) and math.isinf(r_last[-1])
+        cov_ok = bool(got_odoms) and got_odoms[-1].twist.covariance[0] > 0.0
+        init_ok = len(got_inits) == 1 and abs(got_inits[0].pose.pose.position.x - 0.0) < 1e-3
+
+        print(
+            f"VIRTUAL_OBS_DETAIL: math_ok={math_ok} (hit={center_hit:.3f}m, +inf={side_inf_preserved}), "
+            f"scan_ok={scan_ok}, cov_ok={cov_ok}, amcl_init_ok={init_ok} (n_init={len(got_inits)})"
+        )
+        return 0 if (math_ok and scan_ok and cov_ok and init_ok) else 1
+    finally:
+        executor.shutdown()
+        probe.destroy_node()
+        adapter.destroy_node()
+        rclpy.shutdown()
+
+
 def _detect_running_stack(timeout_s: float = 1.2) -> bool:
     """Return True if autodrive_f110th_adapter is already active on the ROS graph."""
     probe = Node("autodrive_stack_detector")
@@ -512,10 +624,17 @@ def main() -> int:
         action="store_true",
         help="Internal mode: run only the isolated standalone watchdog check",
     )
+    parser.add_argument(
+        "--virtual-obs-only",
+        action="store_true",
+        help="Internal mode: run virtual Q2 obstacle ray-casting, REP-117 +inf, and AMCL init check",
+    )
     args = parser.parse_args()
 
     if args.watchdog_only:
         return _run_watchdog_only()
+    if args.virtual_obs_only:
+        return _run_virtual_obs_and_amcl_check()
 
     rclpy.init()
     launched_proc: Optional[subprocess.Popen] = None
@@ -726,8 +845,25 @@ def main() -> int:
         print(f"[FAIL] {msg}")
         failed_checks.append(msg)
 
+    # ---- Check 6: Virtual Q2 box & ghost-opponent ray-casting + REP-117 +inf ----
+    vr_res = subprocess.run(
+        [sys.executable, os.path.abspath(__file__), "--virtual-obs-only"],
+        env=wd_env,
+        capture_output=True,
+        text=True,
+        timeout=15.0,
+    )
+    vr_detail = (vr_res.stdout or "").strip().splitlines()
+    vr_summary = vr_detail[-1] if vr_detail else (vr_res.stderr or "").strip()
+    if vr_res.returncode == 0:
+        print(f"[PASS] Virtual obstacle & AMCL init ({vr_summary})")
+    else:
+        msg = f"Virtual obstacle & AMCL init failed (rc={vr_res.returncode}): {vr_summary}"
+        print(f"[FAIL] {msg}")
+        failed_checks.append(msg)
+
     if not failed_checks:
-        print("[AUTODRIVE ADAPTER PASS] All 5 checks passed.")
+        print("[AUTODRIVE ADAPTER PASS] All 6 checks passed.")
         return 0
 
     print(f"[AUTODRIVE ADAPTER FAIL] {len(failed_checks)} check(s) failed:")

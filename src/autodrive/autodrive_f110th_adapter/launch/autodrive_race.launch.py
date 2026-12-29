@@ -19,6 +19,7 @@ def _get_launch_source(package_name: str, base_name: str) -> AnyLaunchDescriptio
 
 def generate_launch_description():
     pkg_bringup = get_package_share_directory('race_bringup')
+    pkg_adapter = get_package_share_directory('autodrive_f110th_adapter')
 
     map_name_arg = DeclareLaunchArgument('map_name', default_value='ifac_roboracer')
     trajectory_type_arg = DeclareLaunchArgument('trajectory_type', default_value='minimum_curvature')
@@ -29,14 +30,27 @@ def generate_launch_description():
     max_throttle_arg = DeclareLaunchArgument('max_throttle', default_value='0.25')
     launch_bridge_arg = DeclareLaunchArgument('launch_bridge', default_value='true')
     launch_foxglove_arg = DeclareLaunchArgument('launch_foxglove', default_value='true')
+    virtual_obstacles_arg = DeclareLaunchArgument('virtual_obstacles_json', default_value='')
+    ghost_opponent_arg = DeclareLaunchArgument('ghost_opponent_enable', default_value='false')
+    ghost_speed_arg = DeclareLaunchArgument('ghost_opponent_speed_scale', default_value='0.45')
+    ghost_start_s_arg = DeclareLaunchArgument('ghost_opponent_start_s', default_value='8.0')
 
+    localize_bool = ParameterValue(
+        PythonExpression(["'", LaunchConfiguration('localize'), "'.lower() in ('true', '1')"]),
+        value_type=bool,
+    )
     not_localize_bool = ParameterValue(
         PythonExpression(["'", LaunchConfiguration('localize'), "'.lower() not in ('true', '1')"]),
+        value_type=bool,
+    )
+    ghost_bool = ParameterValue(
+        PythonExpression(["'", LaunchConfiguration('ghost_opponent_enable'), "'.lower() in ('true', '1')"]),
         value_type=bool,
     )
     map_path = PathJoinSubstitution([pkg_bringup, 'maps', LaunchConfiguration('map_name')])
     l1_params = os.path.join(pkg_bringup, 'config', 'SIM', 'l1_params.yaml')
     ekf_config = os.path.join(pkg_bringup, 'config', 'ekf.yaml')
+    amcl_config = os.path.join(pkg_adapter, 'config', 'amcl_autodrive.yaml')
 
     autodrive_bridge = Node(
         package='autodrive_roboracer',
@@ -55,10 +69,17 @@ def generate_launch_description():
         output='screen',
         parameters=[{
             'max_throttle': LaunchConfiguration('max_throttle'),
-            'use_sim_speed': True,
+            'use_sim_speed': not_localize_bool,
             'use_ground_truth_odom': not_localize_bool,
+            'auto_init_amcl': localize_bool,
             'publish_odom_tf': not_localize_bool,
             'publish_map_tf': not_localize_bool,
+            'virtual_obstacles_json': ParameterValue(
+                LaunchConfiguration('virtual_obstacles_json'), value_type=str
+            ),
+            'ghost_opponent_enable': ghost_bool,
+            'ghost_opponent_speed_scale': LaunchConfiguration('ghost_opponent_speed_scale'),
+            'ghost_opponent_start_s': LaunchConfiguration('ghost_opponent_start_s'),
         }],
     )
 
@@ -123,6 +144,7 @@ def generate_launch_description():
                 ),
                 launch_arguments={
                     'map_name': LaunchConfiguration('map_name'),
+                    'params_file': amcl_config,
                     'use_sim_time': 'false',
                 }.items(),
             ),
@@ -131,7 +153,10 @@ def generate_launch_description():
                 executable='carstate_node',
                 name='carstate_node',
                 output='screen',
-                remappings=[('/odom_out', '/car_state/odom')],
+                remappings=[
+                    ('/early_fusion/odom', '/odometry/filtered'),
+                    ('/odom_out', '/car_state/odom'),
+                ],
                 parameters=[{'frenet_bool': True, 'use_sim_time': False}],
             ),
         ],
@@ -187,6 +212,10 @@ def generate_launch_description():
         max_throttle_arg,
         launch_bridge_arg,
         launch_foxglove_arg,
+        virtual_obstacles_arg,
+        ghost_opponent_arg,
+        ghost_speed_arg,
+        ghost_start_s_arg,
         autodrive_bridge,
         adapter_node,
         global_parameters_node,
