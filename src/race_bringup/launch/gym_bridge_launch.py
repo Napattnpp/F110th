@@ -111,6 +111,10 @@ def launch_setup(context, *args, **kwargs):
     sim_preset_str = LaunchConfiguration('sim_preset').perform(context).strip().lower()
     sim_seed_str = LaunchConfiguration('sim_seed').perform(context).strip()
     sim_mu_str = LaunchConfiguration('sim_mu').perform(context).strip()
+    sim_wall_shift_m_str = LaunchConfiguration('sim_wall_shift_m').perform(context).strip()
+    sim_wall_shift_s_str = LaunchConfiguration('sim_wall_shift_s').perform(context).strip()
+    sim_wall_shift_len_str = LaunchConfiguration('sim_wall_shift_len_m').perform(context).strip()
+    sim_wall_shift_side_str = LaunchConfiguration('sim_wall_shift_side').perform(context).strip()
     teleop = bridge_params['kb_teleop']
     use_sim_time = bridge_params['use_sim_time']
     map_yaml_path_str = LaunchConfiguration('map_yaml_path').perform(context)
@@ -207,6 +211,14 @@ def launch_setup(context, *args, **kwargs):
         bridge_overrides['sim_seed'] = int(sim_seed_str)
     if sim_mu_str:
         bridge_overrides['sim_mu'] = float(sim_mu_str)
+    if sim_wall_shift_m_str:
+        bridge_overrides['sim_wall_shift_m'] = float(sim_wall_shift_m_str)
+    if sim_wall_shift_s_str:
+        bridge_overrides['sim_wall_shift_s'] = float(sim_wall_shift_s_str)
+    if sim_wall_shift_len_str:
+        bridge_overrides['sim_wall_shift_len_m'] = float(sim_wall_shift_len_str)
+    if sim_wall_shift_side_str:
+        bridge_overrides['sim_wall_shift_side'] = sim_wall_shift_side_str
 
     bridge_node = Node(
         package='f1tenth_gym_ros',
@@ -499,6 +511,26 @@ def generate_launch_description():
             'sim_mu',
             default_value='',
             description='Optional tire friction coefficient override (overrides preset mu; default medium=0.72 when realistic:=true)'
+        ),
+        DeclareLaunchArgument(
+            'sim_wall_shift_m',
+            default_value='0.0',
+            description='Opt-in kicked-wall stress mode: inward wall shift [m] in Gym occupancy map only (0.0 = disabled)'
+        ),
+        DeclareLaunchArgument(
+            'sim_wall_shift_s',
+            default_value='-1.0',
+            description='Target Frenet s [m] center for kicked-wall shift (-1.0 = auto-pick highest |kappa| corner)'
+        ),
+        DeclareLaunchArgument(
+            'sim_wall_shift_len_m',
+            default_value='3.0',
+            description='Arc length [m] of kicked-wall shifted sector'
+        ),
+        DeclareLaunchArgument(
+            'sim_wall_shift_side',
+            default_value='outer',
+            description='Which wall to shift inward: outer | left | right'
         ),
         DeclareLaunchArgument(
             'opp_avoid_obstacles',

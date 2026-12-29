@@ -215,6 +215,209 @@ def _load_track_from_yaml(map_yaml_path: pathlib.Path, scale: float) -> tuple[Tr
     has_reference_line = centerline is not None or raceline is not None
     return track, has_reference_line
 
+
+def _apply_kicked_wall_shift(
+    track: Track,
+    shift_m: float,
+    shift_s: float = -1.0,
+    shift_len_m: float = 3.0,
+    shift_side: str = "outer",
+) -> dict | None:
+    """Shift a corner wall inward in Gym's occupancy_map only (leaving map_server untouched).
+
+    Returns metadata dict ``{side, shift_m, s0, s1, s_center, track_length, pixels}``
+    when applied, or ``None`` if ``shift_m <= 0.0`` or no reference line is available.
+    """
+    shift_m = float(shift_m)
+    if shift_m <= 0.0:
+        return None
+
+    ref_line = track.centerline if track.centerline is not None else track.raceline
+    if ref_line is None or ref_line.xs is None or len(ref_line.xs) < 3:
+        return None
+
+    xs = np.asarray(ref_line.xs, dtype=np.float64)
+    ys = np.asarray(ref_line.ys, dtype=np.float64)
+
+    # Drop duplicate closing endpoint if present so periodic interpolation is strictly increasing
+    if len(xs) > 3 and math.hypot(xs[-1] - xs[0], ys[-1] - ys[0]) < 1e-4:
+        xs = xs[:-1]
+        ys = ys[:-1]
+        raw_yaws = (
+            np.asarray(ref_line.yaws[:-1], dtype=np.float64)
+            if ref_line.yaws is not None and len(ref_line.yaws) == len(ref_line.xs)
+            else None
+        )
+        raw_ks = (
+            np.asarray(ref_line.ks[:-1], dtype=np.float64)
+            if ref_line.ks is not None and len(ref_line.ks) == len(ref_line.xs)
+            else None
+        )
+    else:
+        raw_yaws = (
+            np.asarray(ref_line.yaws, dtype=np.float64)
+            if ref_line.yaws is not None and len(ref_line.yaws) == len(xs)
+            else None
+        )
+        raw_ks = (
+            np.asarray(ref_line.ks, dtype=np.float64)
+            if ref_line.ks is not None and len(ref_line.ks) == len(xs)
+            else None
+        )
+
+    dx_fwd = np.roll(xs, -1) - xs
+    dy_fwd = np.roll(ys, -1) - ys
+    seg_ds = np.hypot(dx_fwd, dy_fwd)
+    track_length = float(np.sum(seg_ds))
+    if track_length <= 1e-3:
+        return None
+    ss = np.concatenate([[0.0], np.cumsum(seg_ds[:-1])])
+
+    if raw_yaws is not None and np.all(np.isfinite(raw_yaws)):
+        psis = raw_yaws
+    else:
+        dx_c = np.roll(xs, -1) - np.roll(xs, 1)
+        dy_c = np.roll(ys, -1) - np.roll(ys, 1)
+        psis = np.arctan2(dy_c, dx_c)
+
+    if raw_ks is not None and np.all(np.isfinite(raw_ks)):
+        kappas = raw_ks
+    else:
+        dpsi = np.arctan2(
+            np.sin(np.roll(psis, -1) - np.roll(psis, 1)),
+            np.cos(np.roll(psis, -1) - np.roll(psis, 1)),
+        )
+        ds_c = np.maximum(np.roll(seg_ds, 1) + seg_ds, 1e-4)
+        kappas = dpsi / ds_c
+
+    if float(shift_s) < 0.0:
+        abs_k = np.abs(kappas)
+        if float(np.max(abs_k)) > 1e-3:
+            mean_ds = max(track_length / len(xs), 1e-3)
+            win = max(1, int(round(1.0 / mean_ds)))
+            if win > 1:
+                pad = win // 2
+                padded = np.concatenate([abs_k[-pad:], abs_k, abs_k[:pad]])
+                kernel = np.ones(2 * pad + 1, dtype=np.float64) / (2 * pad + 1)
+                smooth_k = np.convolve(padded, kernel, mode="valid")[: len(abs_k)]
+                apex_idx = int(np.argmax(smooth_k))
+            else:
+                apex_idx = int(np.argmax(abs_k))
+            s_center = float(ss[apex_idx])
+        else:
+            s_center = 0.35 * track_length
+    else:
+        s_center = float(shift_s) % track_length
+
+    eff_len = min(max(0.1, float(shift_len_m)), track_length)
+    s0 = (s_center - 0.5 * eff_len) % track_length
+    s1 = (s_center + 0.5 * eff_len) % track_length
+
+    signed_dist = (ss - s_center + 0.5 * track_length) % track_length - 0.5 * track_length
+    sector_mask = np.abs(signed_dist) <= 0.5 * eff_len
+    if not np.any(sector_mask):
+        sector_mask[int(np.argmin(np.abs(signed_dist)))] = True
+
+    side_req = str(shift_side).strip().lower() or "outer"
+    if side_req == "left":
+        resolved_side = "left"
+    elif side_req == "right":
+        resolved_side = "right"
+    elif side_req == "outer":
+        mean_kappa = float(np.mean(kappas[sector_mask]))
+        resolved_side = "right" if mean_kappa > 0.0 else "left"
+    else:
+        raise ValueError(
+            f"Unknown sim_wall_shift_side '{shift_side}'. Expected 'outer', 'left', or 'right'."
+        )
+
+    occ = track.occupancy_map
+    orig_occ = occ.copy()
+    height, width = occ.shape[:2]
+    res = float(track.spec.resolution)
+    orig_x, orig_y, orig_theta = (
+        float(track.spec.origin[0]),
+        float(track.spec.origin[1]),
+        float(track.spec.origin[2]),
+    )
+    orig_c = math.cos(orig_theta)
+    orig_s = math.sin(orig_theta)
+
+    def _world_to_rc(wx: float, wy: float) -> tuple[int, int]:
+        xt = wx - orig_x
+        yt = wy - orig_y
+        xr = xt * orig_c + yt * orig_s
+        yr = -xt * orig_s + yt * orig_c
+        if xr < 0.0 or xr >= width * res or yr < 0.0 or yr >= height * res:
+            return -1, -1
+        return int(yr / res), int(xr / res)
+
+    # Periodic arrays for smooth interpolation over [0, track_length]
+    s_ext = np.concatenate([ss, [track_length]])
+    x_ext = np.concatenate([xs, [xs[0]]])
+    y_ext = np.concatenate([ys, [ys[0]]])
+    cos_ext = np.concatenate([np.cos(psis), [math.cos(psis[0])]])
+    sin_ext = np.concatenate([np.sin(psis), [math.sin(psis[0])]])
+
+    ds_sample = min(0.4 * res, 0.025)
+    n_samples = max(2, int(math.ceil(eff_len / ds_sample)) + 1)
+    offsets = np.linspace(-0.5 * eff_len, 0.5 * eff_len, n_samples)
+    s_queries = (s_center + offsets) % track_length
+
+    qx = np.interp(s_queries, s_ext, x_ext)
+    qy = np.interp(s_queries, s_ext, y_ext)
+    qpsi = np.arctan2(
+        np.interp(s_queries, s_ext, sin_ext),
+        np.interp(s_queries, s_ext, cos_ext),
+    )
+
+    march_step = 0.4 * res
+    max_search = 6.0
+    n_march = int(math.ceil(max_search / march_step))
+    min_thick = max(shift_m, 2.5 * res)
+
+    for wx, wy, psi in zip(qx, qy, qpsi):
+        if resolved_side == "left":
+            nx, ny = -math.sin(psi), math.cos(psi)
+        else:
+            nx, ny = math.sin(psi), -math.cos(psi)
+        tx, ty = math.cos(psi), math.sin(psi)
+
+        # Ray-march outward against original occupancy_map to find the existing wall face
+        d_wall = None
+        for step_i in range(1, n_march + 1):
+            d = step_i * march_step
+            r, c = _world_to_rc(wx + d * nx, wy + d * ny)
+            if r < 0 or c < 0 or orig_occ[r, c] <= 0.0:
+                d_wall = d
+                break
+        if d_wall is None:
+            continue
+
+        # Paint a solid, leak-free wall slab extending inward by shift_m (min 2-3 px thick)
+        d_in_start = max(0.0, d_wall - shift_m)
+        d_in_end = max(d_wall + 0.5 * res, d_in_start + min_thick)
+        n_fill = max(2, int(math.ceil((d_in_end - d_in_start) / march_step)) + 1)
+        for d_fill in np.linspace(d_in_start, d_in_end, n_fill):
+            bx = wx + d_fill * nx
+            by = wy + d_fill * ny
+            # Small tangent footprint ensures zero diagonal pinholes on curved walls
+            for t_off in (-0.4 * res, 0.0, 0.4 * res):
+                r, c = _world_to_rc(bx + t_off * tx, by + t_off * ty)
+                if 0 <= r < height and 0 <= c < width:
+                    occ[r, c] = 0.0
+
+    pixels_changed = int(np.sum((orig_occ > 0.0) & (occ == 0.0)))
+    return {
+        "side": resolved_side,
+        "shift_m": shift_m,
+        "s0": s0,
+        "s1": s1,
+        "s_center": s_center,
+        "track_length": track_length,
+        "pixels": pixels_changed,
+    }
+
 class GymBridge(Node):
     def __init__(self):
         super().__init__('gym_bridge')
@@ -250,6 +453,10 @@ class GymBridge(Node):
         self.declare_parameter('odom_pos_noise_std', -1.0)
         self.declare_parameter('odom_yaw_noise_std', -1.0)
         self.declare_parameter('odom_noise_tau_s', 0.25)
+        self.declare_parameter('sim_wall_shift_m', 0.0)
+        self.declare_parameter('sim_wall_shift_s', -1.0)
+        self.declare_parameter('sim_wall_shift_len_m', 3.0)
+        self.declare_parameter('sim_wall_shift_side', 'outer')
         self.declare_parameter('map_img_ext', '.png')
         self.declare_parameter('num_agent', 1)
         self.declare_parameter('sx', 0.0)
@@ -373,6 +580,29 @@ class GymBridge(Node):
             self.get_logger().warning(
                 'Map has no centerline/raceline; disabling frenet frame and lap counting.'
             )
+
+        sim_wall_shift_m = float(self.get_parameter('sim_wall_shift_m').value)
+        if sim_wall_shift_m > 0.0:
+            sim_wall_shift_s = float(self.get_parameter('sim_wall_shift_s').value)
+            sim_wall_shift_len_m = float(self.get_parameter('sim_wall_shift_len_m').value)
+            sim_wall_shift_side = str(self.get_parameter('sim_wall_shift_side').value)
+            shift_info = _apply_kicked_wall_shift(
+                loaded_map,
+                shift_m=sim_wall_shift_m,
+                shift_s=sim_wall_shift_s,
+                shift_len_m=sim_wall_shift_len_m,
+                shift_side=sim_wall_shift_side,
+            )
+            if shift_info is not None:
+                self.get_logger().info(
+                    f"[KICKED-WALL SIM] Shifted {shift_info['side']} wall inward by "
+                    f"{shift_info['shift_m']:.2f}m over s=[{shift_info['s0']:.2f}..{shift_info['s1']:.2f}]m "
+                    f"({shift_info['pixels']} pixels)"
+                )
+            else:
+                self.get_logger().warning(
+                    "[KICKED-WALL SIM] Requested wall shift skipped: map has no reference line."
+                )
             
         lidar_enabled = self.get_parameter('lidar_enabled').value
         scan_num_beams = self.get_parameter('scan_num_beams').value

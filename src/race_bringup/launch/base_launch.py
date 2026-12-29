@@ -97,6 +97,26 @@ def generate_launch_description():
         default_value='',
         description='Optional tire friction coefficient override (overrides preset mu; default medium=0.72 when realistic:=true)'
     )
+    sim_wall_shift_m_arg = DeclareLaunchArgument(
+        'sim_wall_shift_m',
+        default_value='0.0',
+        description='Opt-in kicked-wall stress mode: inward wall shift [m] in Gym occupancy map only (0.0 = disabled)'
+    )
+    sim_wall_shift_s_arg = DeclareLaunchArgument(
+        'sim_wall_shift_s',
+        default_value='-1.0',
+        description='Target Frenet s [m] center for kicked-wall shift (-1.0 = auto-pick highest |kappa| corner)'
+    )
+    sim_wall_shift_len_m_arg = DeclareLaunchArgument(
+        'sim_wall_shift_len_m',
+        default_value='3.0',
+        description='Arc length [m] of kicked-wall shifted sector'
+    )
+    sim_wall_shift_side_arg = DeclareLaunchArgument(
+        'sim_wall_shift_side',
+        default_value='outer',
+        description='Which wall to shift inward: outer | left | right'
+    )
     opp_avoid_obstacles_arg = DeclareLaunchArgument(
         'opp_avoid_obstacles',
         default_value='true',
@@ -159,6 +179,10 @@ def generate_launch_description():
                     'sim_preset': LaunchConfiguration('sim_preset'),
                     'sim_seed': LaunchConfiguration('sim_seed'),
                     'sim_mu': LaunchConfiguration('sim_mu'),
+                    'sim_wall_shift_m': LaunchConfiguration('sim_wall_shift_m'),
+                    'sim_wall_shift_s': LaunchConfiguration('sim_wall_shift_s'),
+                    'sim_wall_shift_len_m': LaunchConfiguration('sim_wall_shift_len_m'),
+                    'sim_wall_shift_side': LaunchConfiguration('sim_wall_shift_side'),
                 }.items()
             )
         )
@@ -323,6 +347,10 @@ def generate_launch_description():
         sim_preset_arg,
         sim_seed_arg,
         sim_mu_arg,
+        sim_wall_shift_m_arg,
+        sim_wall_shift_s_arg,
+        sim_wall_shift_len_m_arg,
+        sim_wall_shift_side_arg,
         opp_avoid_obstacles_arg,
         sim_group,
         physical_group,
