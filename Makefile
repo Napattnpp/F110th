@@ -8,7 +8,7 @@ ORIGINAL_XAUTHORITY := $(XAUTHORITY)
 -include .env
 export
 
-.PHONY: help setup bootstrap configure build up attach stop clean push prune tuner optimize start_line benchmark monitor profile init_map finish_map clean_map clean_web map_status map_pipeline hardware_check network_check preflight check_map latency_check record sysid evaluate pf_benchmark diagnose verify_h2h fuzz_h2h eval_h2h
+.PHONY: help setup bootstrap configure build up attach stop clean push prune tuner optimize start_line benchmark monitor profile init_map finish_map clean_map clean_web map_status map_pipeline hardware_check network_check preflight check_map latency_check record sysid evaluate pf_benchmark diagnose verify_h2h fuzz_h2h fuzz_q2 eval_h2h
 
 ifneq ($(wildcard /.dockerenv),)
     PYTHON := python3
@@ -267,6 +267,13 @@ fuzz_h2h: ## Brute-force teleported H2H overtake matrix across track sectors: ma
 		bash -c "source /opt/ros/humble/setup.bash && source out/install/setup.bash && python3 scripts/benchmarks/fuzz_overtake_matrix.py --cases $(or $(CASES),12) --gap $(or $(GAP),2.2) --timeout $(or $(TIMEOUT),8)"; \
 	else \
 		docker compose exec -it -u $(USER) $(SERVICE) bash -c "source /opt/ros/humble/setup.bash && source out/install/setup.bash && python3 scripts/benchmarks/fuzz_overtake_matrix.py --cases $(or $(CASES),12) --gap $(or $(GAP),2.2) --timeout $(or $(TIMEOUT),8)"; \
+	fi
+
+fuzz_q2: ## Randomized Q2 2-box static-obstacle Monte Carlo fuzzer: make fuzz_q2 [MAP=ifac_roboracer] [TRIALS=20] [SEED=42]
+	@if [ -f /opt/ros/humble/setup.bash ]; then \
+		bash -c "source /opt/ros/humble/setup.bash && source out/install/setup.bash && python3 scripts/benchmarks/fuzz_q2_obstacles.py --map $(or $(MAP),ifac_roboracer) --trials $(or $(TRIALS),20) --seed $(or $(SEED),42)"; \
+	else \
+		docker compose exec -T -e DISPLAY= -u $(USER) $(SERVICE) bash -c "source /opt/ros/humble/setup.bash && source out/install/setup.bash && python3 scripts/benchmarks/fuzz_q2_obstacles.py --map $(or $(MAP),ifac_roboracer) --trials $(or $(TRIALS),20) --seed $(or $(SEED),42)"; \
 	fi
 
 eval_h2h: ## Headless 4-mode H2H & Solo scorecard (0-100%): make eval_h2h [MAP=ifac_roboracer] [CELLS=solo_oracle,solo_sensor,h2h_oracle,h2h_sensor]
