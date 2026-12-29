@@ -36,8 +36,8 @@ def generate_launch_description():
     )
     ctrl_algo_arg = DeclareLaunchArgument(
         'ctrl_algo',
-        default_value='MAP',
-        description='Control algorithm: MAP / PP'
+        default_value='LATTICE',
+        description='Control algorithm: LATTICE / MAP / PP'
     )
     measure_arg = DeclareLaunchArgument(
         'measure',

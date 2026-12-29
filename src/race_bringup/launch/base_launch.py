@@ -79,7 +79,7 @@ def generate_launch_description():
     )
     realistic_arg = DeclareLaunchArgument(
         'realistic',
-        default_value='false',
+        default_value='true',
         description='Enable ORIN1-calibrated realistic Sim2Real profile (delay, slew, LiDAR noise/dropout, AMCL jitter, friction)'
     )
     sim_preset_arg = DeclareLaunchArgument(

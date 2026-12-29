@@ -113,43 +113,40 @@ tmux split-window -v -t "${SESSION_NAME}:1.1" -c "${REPO_ROOT}"
 # 3. Split right half horizontally (top-right & bottom-right)
 tmux split-window -v -t "${SESSION_NAME}:1.3" -c "${REPO_ROOT}"
 
-# Pre-populate Pane 1 (Top-Left): Base Bringup
+# Pre-populate Pane 1 (Top-Left): Base Bringup (only emit non-default overrides)
 if [ "${SIM_MODE}" = "true" ]; then
-    BASE_COMMENT="# 1. Base Bringup (Sensors, Localization, ${TRAJ_TYPE}, oracle=${ORACLE_MODE}, realistic=${REALISTIC_MODE}"
-    BASE_CMD="ros2 launch race_bringup base_launch.py sim:=true map_name:=${MAP_NAME} trajectory_type:=${TRAJ_TYPE} num_agent:=${NUM_AGENT} oracle:=${ORACLE_MODE}"
+    BASE_COMMENT="# 1. Base Bringup (sim, ${TRAJ_TYPE}, oracle=${ORACLE_MODE}, realistic=${REALISTIC_MODE}, preset=${SIM_PRESET}"
+    BASE_CMD="ros2 launch race_bringup base_launch.py sim:=true map_name:=${MAP_NAME} trajectory_type:=${TRAJ_TYPE}"
+    [ "${NUM_AGENT}" = "2" ] && BASE_CMD="${BASE_CMD} num_agent:=2"
+    [ "${ORACLE_MODE}" = "true" ] && BASE_CMD="${BASE_CMD} oracle:=true"
     [ -n "${OPP_TRAJ}" ] && BASE_CMD="${BASE_CMD} opp_traj_type:=${OPP_TRAJ}"
     [ -n "${OPP_SPEED}" ] && BASE_CMD="${BASE_CMD} opp_speed_scale:=${OPP_SPEED}"
-    if [ "${REALISTIC_MODE}" = "true" ]; then
-        BASE_COMMENT="${BASE_COMMENT}, preset=${SIM_PRESET}"
-        BASE_CMD="${BASE_CMD} realistic:=true sim_preset:=${SIM_PRESET}"
-        if [ -n "${SIM_MU}" ]; then
-            BASE_COMMENT="${BASE_COMMENT}, mu=${SIM_MU}"
-            BASE_CMD="${BASE_CMD} sim_mu:=${SIM_MU}"
-        fi
-    else
+    if [ "${REALISTIC_MODE}" = "false" ]; then
         BASE_CMD="${BASE_CMD} realistic:=false"
-        if [ -n "${SIM_MU}" ]; then
-            BASE_COMMENT="${BASE_COMMENT}, mu=${SIM_MU}"
-            BASE_CMD="${BASE_CMD} sim_mu:=${SIM_MU}"
-        fi
+    elif [ "${SIM_PRESET}" != "medium" ]; then
+        BASE_CMD="${BASE_CMD} sim_preset:=${SIM_PRESET}"
+    fi
+    if [ -n "${SIM_MU}" ]; then
+        BASE_COMMENT="${BASE_COMMENT}, mu=${SIM_MU}"
+        BASE_CMD="${BASE_CMD} sim_mu:=${SIM_MU}"
     fi
     BASE_COMMENT="${BASE_COMMENT})"
     tmux send-keys -t "${SESSION_NAME}:1.1" "${BASE_COMMENT}" C-m
     tmux send-keys -t "${SESSION_NAME}:1.1" "${BASE_CMD}"
 else
-    BASE_CMD="ros2 launch race_bringup base_launch.py sim:=${SIM_MODE} map_name:=${MAP_NAME} trajectory_type:=${TRAJ_TYPE}"
+    BASE_CMD="ros2 launch race_bringup base_launch.py map_name:=${MAP_NAME} trajectory_type:=${TRAJ_TYPE}"
     [ -n "${LOCALIZER}" ] && BASE_CMD="${BASE_CMD} localize_method:=${LOCALIZER}"
-    tmux send-keys -t "${SESSION_NAME}:1.1" "# 1. Base Bringup (Sensors, Localization=${LOCALIZER:-pf}, ${TRAJ_TYPE}, oracle=${ORACLE_MODE})" C-m
+    tmux send-keys -t "${SESSION_NAME}:1.1" "# 1. Base Bringup (car, localizer=${LOCALIZER:-pf}, ${TRAJ_TYPE}, oracle=${ORACLE_MODE})" C-m
     tmux send-keys -t "${SESSION_NAME}:1.1" "${BASE_CMD}"
 fi
 
-# Pre-populate Pane 3 (Top-Right): Race Mode (head_to_head / qualifying / timetrials)
+# Pre-populate Pane 3 (Top-Right): Race Mode (only emit non-default overrides)
 tmux send-keys -t "${SESSION_NAME}:1.3" "# 2. Race Controller & Planner (${RACE_LAUNCH}, ctrl=${CTRL_ALGO}, oracle=${ORACLE_MODE})" C-m
-if [ "${RACE_LAUNCH}" = "timetrials_launch.py" ]; then
-    tmux send-keys -t "${SESSION_NAME}:1.3" "ros2 launch race_bringup timetrials_launch.py sim:=${SIM_MODE} ctrl_algo:=${CTRL_ALGO}"
-else
-    tmux send-keys -t "${SESSION_NAME}:1.3" "ros2 launch race_bringup ${RACE_LAUNCH} sim:=${SIM_MODE} oracle:=${ORACLE_MODE} ctrl_algo:=${CTRL_ALGO}"
-fi
+RACE_CMD="ros2 launch race_bringup ${RACE_LAUNCH}"
+[ "${SIM_MODE}" = "true" ] && RACE_CMD="${RACE_CMD} sim:=true"
+[ "${ORACLE_MODE}" = "true" ] && [ "${RACE_LAUNCH}" != "timetrials_launch.py" ] && RACE_CMD="${RACE_CMD} oracle:=true"
+[ "${CTRL_ALGO}" != "LATTICE" ] && RACE_CMD="${RACE_CMD} ctrl_algo:=${CTRL_ALGO}"
+tmux send-keys -t "${SESSION_NAME}:1.3" "${RACE_CMD}"
 
 # Pre-populate Pane 2 (Bottom-Left): Foxglove Bridge
 tmux send-keys -t "${SESSION_NAME}:1.2" "# 3. Foxglove WebSocket Bridge (ws://localhost:8765)" C-m

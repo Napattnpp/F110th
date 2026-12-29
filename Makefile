@@ -8,7 +8,7 @@ ORIGINAL_XAUTHORITY := $(XAUTHORITY)
 -include .env
 export
 
-.PHONY: help setup bootstrap configure build up attach stop clean push prune tuner optimize start_line benchmark monitor profile init_map finish_map clean_map clean_web map_status map_pipeline hardware_check network_check preflight check_map latency_check record sysid evaluate pf_benchmark diagnose verify_h2h fuzz_h2h fuzz_q2 eval_h2h autodrive_map autodrive_race autodrive_test sim race
+.PHONY: help setup bootstrap configure build up attach stop clean push prune tuner optimize start_line benchmark monitor profile init_map finish_map clean_map clean_web map_status map_pipeline hardware_check network_check preflight check_map latency_check record sysid evaluate pf_benchmark diagnose verify_h2h fuzz_h2h fuzz_q2 eval_h2h autodrive_map autodrive_race autodrive_test
 
 ifneq ($(wildcard /.dockerenv),)
     PYTHON := python3
@@ -220,12 +220,6 @@ pitlane: ## Launch 4-pane pitlane dashboard (defaults: CTRL=LATTICE, LOCALIZER=p
 	else \
 		docker compose exec -e CYCLONEDDS_URI="file:///etc/cyclonedds.xml" -it -u $(USER) $(SERVICE) bash scripts/race/pitlane_session.sh "$(or $(MAP),ifac_roboracer)" "$(SIM)" "$(OPP)" "$(OPP_TRAJ)" "$(OPP_SPEED)" "$(TRAJ)" "$(ORACLE)" "$(MODE)" "$(CTRL)" "$(REALISTIC)" "$(MU)" "$(PRESET)" "$(LOCALIZER)"; \
 	fi
-
-sim: ## Launch 2D Gym sim pitlane (defaults: LATTICE, iqp, h2h, realistic): make sim [MAP=ifac_roboracer] [TRAJ=iqp|sp|cl] [OPP=true] [MODE=h2h|qual|tt]
-	@$(MAKE) pitlane SIM=true $(if $(MAP),MAP=$(MAP),) $(if $(TRAJ),TRAJ=$(TRAJ),) $(if $(MODE),MODE=$(MODE),) $(if $(OPP),OPP=$(OPP),) $(if $(CTRL),CTRL=$(CTRL),) $(if $(ORACLE),ORACLE=$(ORACLE),) $(if $(REALISTIC),REALISTIC=$(REALISTIC),) $(if $(PRESET),PRESET=$(PRESET),) $(if $(MU),MU=$(MU),) $(if $(OPP_TRAJ),OPP_TRAJ=$(OPP_TRAJ),) $(if $(OPP_SPEED),OPP_SPEED=$(OPP_SPEED),)
-
-race: ## Launch real-car ORIN1 pitlane (defaults: SynPF, LATTICE, iqp, h2h): make race [MAP=ifac_roboracer] [TRAJ=iqp|sp|cl] [LOCALIZER=pf|amcl]
-	@$(MAKE) pitlane SIM=false $(if $(MAP),MAP=$(MAP),) $(if $(TRAJ),TRAJ=$(TRAJ),) $(if $(MODE),MODE=$(MODE),) $(if $(CTRL),CTRL=$(CTRL),) $(if $(LOCALIZER),LOCALIZER=$(LOCALIZER),)
 
 profile: ## View or switch active racecar profile: make profile [CAR=ORIN1|SIM]
 	@if [ -n "$(CAR)" ]; then \
