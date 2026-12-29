@@ -257,15 +257,188 @@ def _plan_lattice_numba(
     if found:
         return best_traj, best_df, True
 
-    # Fallback: in-lane braking trajectory smoothly decelerating to 0.0 m/s before nearest obstacle
+    # Tight-corridor second-pass squeeze (runs ONLY when primary 27-curve pass fails)
+    sq_horizons = np.array([1.0, 1.8, 2.8], dtype=np.float64)
+    wall_margin_sq = wall_margin - 0.05
+    if wall_margin_sq < 0.15:
+        wall_margin_sq = 0.15
+    sq_max_v = 2.2 if 2.2 < max_speed else max_speed
+
+    for h_i in range(3):
+        L = sq_horizons[h_i]
+        ds_step = L / float(M - 1)
+        s_end = (s0 + L) % track_len
+        end_idx = _lookup_s_idx(s_end, wp_s, start_idx)
+        dl_end = max(0.0, wp_dl[end_idx] - wall_margin_sq)
+        dr_end = max(0.0, wp_dr[end_idx] - wall_margin_sq)
+
+        for f_i in range(9):
+            frac = fracs[f_i]
+            if frac > 0.0:
+                d_f = frac * dl_end
+            elif frac < 0.0:
+                d_f = frac * dr_end
+            else:
+                d_f = 0.0
+
+            D = d_f - d0 - c1 * L
+            A = 10.0 * D + 4.0 * c1 * L
+            B = -15.0 * D - 7.0 * c1 * L
+            C = 6.0 * D + 3.0 * c1 * L
+
+            ok = True
+            min_wall_clr = 10.0
+            min_obs_clr = 10.0
+            sum_d2 = 0.0
+            sum_dd2 = 0.0
+            hint = start_idx
+            v_est = max(v0, 1.5)
+
+            for m in range(M):
+                tau = float(m) / float(M - 1)
+                u = tau * L
+                tau2 = tau * tau
+                tau3 = tau2 * tau
+                tau4 = tau3 * tau
+                tau5 = tau4 * tau
+
+                d_m = d0 + c1 * L * tau + A * tau3 + B * tau4 + C * tau5
+                d_prime = c1 + (3.0 * A * tau2 + 4.0 * B * tau3 + 5.0 * C * tau4) / L
+                d_ddot = (6.0 * A * tau + 12.0 * B * tau2 + 20.0 * C * tau3) / (L * L)
+
+                s_m = (s0 + u) % track_len
+                idx = _lookup_s_idx(s_m, wp_s, hint)
+                hint = idx
+
+                dl_m = wp_dl[idx]
+                dr_m = wp_dr[idx]
+                clr_l = dl_m - d_m
+                clr_r = dr_m + d_m
+                w_clr = clr_l if clr_l < clr_r else clr_r
+                if w_clr < wall_margin_sq:
+                    ok = False
+                    break
+                if w_clr < min_wall_clr:
+                    min_wall_clr = w_clr
+
+                t_m = u / v_est
+                for o in range(n_obs):
+                    os0 = obs_frenet[o, 0]
+                    od0 = obs_frenet[o, 1]
+                    ovs = obs_frenet[o, 2]
+                    orad = obs_frenet[o, 3]
+                    o_static = obs_frenet[o, 4] > 0.5
+                    os_t = os0 if o_static else ((os0 + ovs * t_m) % track_len)
+                    ds_o = abs(_wrap_s_diff(s_m - os_t, track_len))
+                    long_rad = orad + 0.14
+                    lat_rad = car_radius + orad + 0.03
+                    if ds_o < long_rad:
+                        dd_o = abs(d_m - od0)
+                        norm_e = (ds_o / long_rad) ** 2 + (dd_o / lat_rad) ** 2
+                        if norm_e < 1.0:
+                            ok = False
+                            break
+                        lat_gap = dd_o - (car_radius + orad)
+                        if lat_gap < min_obs_clr:
+                            min_obs_clr = lat_gap
+                if not ok:
+                    break
+
+                wpsi = wp_psi[idx]
+                x_m = wp_x[idx] - d_m * math.sin(wpsi)
+                y_m = wp_y[idx] + d_m * math.cos(wpsi)
+                kappa_m = wp_kappa[idx] + d_ddot
+                abs_k = abs(kappa_m)
+                mu_local = min(mu_eff, 0.72)
+                v_lat = math.sqrt((mu_local * 9.81 * 0.90) / max(abs_k, 0.05))
+                v_m = wp_v[idx]
+                if v_lat < v_m:
+                    v_m = v_lat
+                if sq_max_v < v_m:
+                    v_m = sq_max_v
+
+                psi_m = _wrap_angle(wpsi + math.atan(d_prime))
+                tb_sum = dl_m + dr_m
+                norm_tb = (w_clr / tb_sum) if tb_sum > 1e-4 else 0.5
+
+                cand_traj[m, 0] = x_m
+                cand_traj[m, 1] = y_m
+                cand_traj[m, 2] = v_m
+                cand_traj[m, 3] = norm_tb
+                cand_traj[m, 4] = s_m
+                cand_traj[m, 5] = kappa_m
+                cand_traj[m, 6] = psi_m
+                cand_traj[m, 7] = 0.0
+
+                sum_d2 += d_m * d_m
+                sum_dd2 += d_ddot * d_ddot
+
+            if not ok:
+                continue
+
+            for m in range(M - 2, -1, -1):
+                v_next = cand_traj[m + 1, 2]
+                v_brk = math.sqrt(v_next * v_next + 2.0 * a_brake * ds_step)
+                if v_brk < cand_traj[m, 2]:
+                    cand_traj[m, 2] = v_brk
+            for m in range(1, M):
+                v_prev = cand_traj[m - 1, 2]
+                v_acc = math.sqrt(v_prev * v_prev + 2.0 * a_accel * ds_step)
+                if v_acc < cand_traj[m, 2]:
+                    cand_traj[m, 2] = v_acc
+
+            mean_v = 0.0
+            for m in range(M):
+                mean_v += cand_traj[m, 2]
+            mean_v /= float(M)
+
+            min_clr = min_wall_clr if min_wall_clr < min_obs_clr else min_obs_clr
+            obs_clr_pen = (0.75 / max(min_obs_clr - 0.03 + 0.08, 0.06)) if min_obs_clr < 5.0 else 0.0
+            cost = (
+                -2.2 * mean_v
+                + 1.4 * (d_f * d_f)
+                + 0.45 * (sum_d2 / float(M))
+                + 0.30 * (sum_dd2 / float(M))
+                + 0.40 / max(min_clr - wall_margin_sq + 0.08, 0.06)
+                + obs_clr_pen
+                + 0.85 * abs(d_f - last_df)
+                - 0.15 * L
+            )
+
+            if cost < best_cost:
+                best_cost = cost
+                best_df = d_f
+                found = True
+                for m in range(M):
+                    for j in range(8):
+                        best_traj[m, j] = cand_traj[m, j]
+
+    if found:
+        return best_traj, best_df, True
+
+    # Smart open-side braking fallback (only if BOTH primary and squeeze passes are blocked)
     L_fb = 4.0
     ds_fb = L_fb / float(M - 1)
     nearest_obs_ds = L_fb
+    nearest_obs_idx = -1
     for o in range(n_obs):
         ds_ahead = (obs_frenet[o, 0] - s0) % track_len
         if 0.0 < ds_ahead < nearest_obs_ds:
             nearest_obs_ds = ds_ahead
-    stop_dist = max(0.0, nearest_obs_ds - 0.85)
+            nearest_obs_idx = o
+    stop_dist = max(0.0, nearest_obs_ds - 0.40)
+
+    d_target = 0.0
+    if nearest_obs_idx >= 0:
+        o_s = obs_frenet[nearest_obs_idx, 0]
+        o_d = obs_frenet[nearest_obs_idx, 1]
+        o_idx = _lookup_s_idx(o_s, wp_s, start_idx)
+        left_room = wp_dl[o_idx] - o_d
+        right_room = wp_dr[o_idx] + o_d
+        if left_room >= right_room:
+            d_target = max(0.0, wp_dl[o_idx] - wall_margin_sq)
+        else:
+            d_target = -max(0.0, wp_dr[o_idx] - wall_margin_sq)
 
     hint = start_idx
     for m in range(M):
@@ -274,7 +447,14 @@ def _plan_lattice_numba(
         idx = _lookup_s_idx(s_m, wp_s, hint)
         hint = idx
         wpsi = wp_psi[idx]
-        d_m = d0 * max(0.0, 1.0 - u / L_fb)
+        blend = min(1.0, u / 2.0)
+        d_m = d0 + (d_target - d0) * blend
+        dl_lim = max(0.0, wp_dl[idx] - wall_margin_sq)
+        dr_lim = max(0.0, wp_dr[idx] - wall_margin_sq)
+        if d_m > dl_lim:
+            d_m = dl_lim
+        elif d_m < -dr_lim:
+            d_m = -dr_lim
         rem = stop_dist - u
         v_m = math.sqrt(2.0 * a_brake * rem) if rem > 0.05 else 0.0
         if v_m > wp_v[idx]:
@@ -290,7 +470,66 @@ def _plan_lattice_numba(
         best_traj[m, 6] = wpsi
         best_traj[m, 7] = -a_brake
 
-    return best_traj, 0.0, False
+    return best_traj, d_target, False
+
+
+def _merge_static_fragments(obs_arr: np.ndarray, track_len: float) -> np.ndarray:
+    """Merge close-range static obstacle fragments (hypot(ds, dd) < 0.48 m) into one disc.
+
+    Dynamic opponents (is_static <= 0.5) and isolated static boxes are never altered.
+    """
+    n = obs_arr.shape[0]
+    if n < 2:
+        return obs_arr
+
+    static_idx = [i for i in range(n) if obs_arr[i, 4] > 0.5]
+    if len(static_idx) < 2:
+        return obs_arr
+
+    half = 0.5 * track_len
+    visited = [False] * len(static_idx)
+    merged_rows = [obs_arr[i] for i in range(n) if obs_arr[i, 4] <= 0.5]
+
+    for a in range(len(static_idx)):
+        if visited[a]:
+            continue
+        comp = [a]
+        visited[a] = True
+        head = 0
+        while head < len(comp):
+            cur = static_idx[comp[head]]
+            head += 1
+            sc, dc = float(obs_arr[cur, 0]), float(obs_arr[cur, 1])
+            for b in range(len(static_idx)):
+                if visited[b]:
+                    continue
+                ob = static_idx[b]
+                ds = (float(obs_arr[ob, 0]) - sc + half) % track_len - half
+                dd = float(obs_arr[ob, 1]) - dc
+                if math.hypot(ds, dd) < 0.48:
+                    visited[b] = True
+                    comp.append(b)
+
+        if len(comp) == 1:
+            merged_rows.append(obs_arr[static_idx[comp[0]]])
+        else:
+            idxs = [static_idx[c] for c in comp]
+            s_ref = float(obs_arr[idxs[0], 0])
+            ds_list = [((float(obs_arr[k, 0]) - s_ref + half) % track_len - half) for k in idxs]
+            d_list = [float(obs_arr[k, 1]) for k in idxs]
+            r_list = [float(obs_arr[k, 3]) for k in idxs]
+            s_avg = (s_ref + sum(ds_list) / len(ds_list)) % track_len
+            d_avg = sum(d_list) / len(d_list)
+            max_span = 0.0
+            for p in range(len(idxs)):
+                for q in range(p + 1, len(idxs)):
+                    sp = math.hypot(ds_list[p] - ds_list[q], d_list[p] - d_list[q])
+                    if sp > max_span:
+                        max_span = sp
+            r_merged = min(0.28, max(max(r_list), 0.5 * max_span + 0.06))
+            merged_rows.append(np.array([s_avg, d_avg, 0.0, r_merged, 1.0], dtype=np.float64))
+
+    return np.ascontiguousarray(np.vstack(merged_rows), dtype=np.float64)
 
 
 class FrenetLatticePlanner:
@@ -455,7 +694,10 @@ class FrenetLatticePlanner:
         if obstacles_frenet is None or len(obstacles_frenet) == 0:
             obs_arr = np.empty((0, 5), dtype=np.float64)
         else:
-            obs_arr = np.ascontiguousarray(obstacles_frenet, dtype=np.float64)
+            obs_arr = _merge_static_fragments(
+                np.ascontiguousarray(obstacles_frenet, dtype=np.float64),
+                float(track_length),
+            )
             if self.t_delay > 1e-4:
                 obs_arr = obs_arr.copy()
                 dyn_mask = obs_arr[:, 4] < 0.5
