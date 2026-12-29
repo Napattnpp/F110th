@@ -142,7 +142,8 @@ class AutoDriveF110thAdapter(Node):
         # Vehicle & control parameters
         self.declare_parameter('max_steer_rad', 0.5236)
         self.declare_parameter('steering_sign', 1.0)
-        self.declare_parameter('wheel_radius', 0.059)
+        # Empirically calibrated from AutoDRIVE Unity IPS vs encoder displacement (0.059 overshot by +22.5%)
+        self.declare_parameter('wheel_radius', 0.048)
         self.declare_parameter('k_ff', 0.025)
         self.declare_parameter('k_p', 0.045)
         self.declare_parameter('k_i', 0.012)
