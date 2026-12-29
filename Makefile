@@ -8,7 +8,7 @@ ORIGINAL_XAUTHORITY := $(XAUTHORITY)
 -include .env
 export
 
-.PHONY: help setup bootstrap configure build up attach stop clean push prune tuner optimize start_line benchmark monitor profile init_map finish_map clean_map clean_web map_status map_pipeline hardware_check network_check preflight check_map latency_check record sysid evaluate pf_benchmark diagnose verify_h2h fuzz_h2h fuzz_q2 eval_h2h
+.PHONY: help setup bootstrap configure build up attach stop clean push prune tuner optimize start_line benchmark monitor profile init_map finish_map clean_map clean_web map_status map_pipeline hardware_check network_check preflight check_map latency_check record sysid evaluate pf_benchmark diagnose verify_h2h fuzz_h2h fuzz_q2 eval_h2h autodrive_map autodrive_race autodrive_test
 
 ifneq ($(wildcard /.dockerenv),)
     PYTHON := python3
@@ -339,4 +339,26 @@ sysid: ## Run Day-1 ROS 2 bag SysID fitter (Pacejka LUT + Soteria delay): make s
 		bash -c "source /opt/ros/humble/setup.bash && source out/install/setup.bash 2>/dev/null || true; python3 scripts/sysid_from_bag.py '$(BAG)' --out-dir '$(or $(OUT),out/sysid)'$(if $(VAL_BAG), --val-bag '$(VAL_BAG)',)$(if $(filter true 1 TRUE,$(APPLY)), --apply,)"; \
 	else \
 		docker compose exec -T -e DISPLAY= -u $(USER) $(SERVICE) bash -c "source /opt/ros/humble/setup.bash && source out/install/setup.bash 2>/dev/null || true; python3 scripts/sysid_from_bag.py '$(BAG)' --out-dir '$(or $(OUT),out/sysid)'$(if $(VAL_BAG), --val-bag '$(VAL_BAG)',)$(if $(filter true 1 TRUE,$(APPLY)), --apply,)"; \
+	fi
+
+##@ 🌐 AutoDRIVE Simulator Bridge
+autodrive_map: ## Launch AutoDRIVE SLAM mapping stack: make autodrive_map [BRIDGE=true] [FTG=false] [FOXGLOVE=true] [MAX_THROTTLE=0.45]
+	@if [ -f /opt/ros/humble/setup.bash ]; then \
+		bash -c "source /opt/ros/humble/setup.bash && source out/install/setup.bash && ros2 launch autodrive_f110th_adapter autodrive_mapping.launch.py launch_bridge:=$(or $(BRIDGE),true) launch_ftg:=$(or $(FTG),false) launch_foxglove:=$(or $(FOXGLOVE),true) max_throttle:=$(or $(MAX_THROTTLE),0.45)"; \
+	else \
+		docker compose exec -T -e DISPLAY= -u $(USER) $(SERVICE) bash -c "source /opt/ros/humble/setup.bash && source out/install/setup.bash && ros2 launch autodrive_f110th_adapter autodrive_mapping.launch.py launch_bridge:=$(or $(BRIDGE),true) launch_ftg:=$(or $(FTG),false) launch_foxglove:=$(or $(FOXGLOVE),true) max_throttle:=$(or $(MAX_THROTTLE),0.45)"; \
+	fi
+
+autodrive_race: ## Launch AutoDRIVE autonomous racing stack: make autodrive_race [MAP=ifac_roboracer] [MODE=tt|h2h] [CTRL=LATTICE] [LOCALIZE=false] [ORACLE=false] [TRAJ=minimum_curvature] [MAX_THROTTLE=0.45] [BRIDGE=true] [FOXGLOVE=true]
+	@if [ -f /opt/ros/humble/setup.bash ]; then \
+		bash -c "source /opt/ros/humble/setup.bash && source out/install/setup.bash && ros2 launch autodrive_f110th_adapter autodrive_race.launch.py map_name:=$(or $(MAP),ifac_roboracer) mode:=$(or $(MODE),tt) ctrl_algo:=$(or $(CTRL),LATTICE) localize:=$(or $(LOCALIZE),false) oracle:=$(or $(ORACLE),false) trajectory_type:=$(or $(TRAJ),minimum_curvature) max_throttle:=$(or $(MAX_THROTTLE),0.45) launch_bridge:=$(or $(BRIDGE),true) launch_foxglove:=$(or $(FOXGLOVE),true)"; \
+	else \
+		docker compose exec -T -e DISPLAY= -u $(USER) $(SERVICE) bash -c "source /opt/ros/humble/setup.bash && source out/install/setup.bash && ros2 launch autodrive_f110th_adapter autodrive_race.launch.py map_name:=$(or $(MAP),ifac_roboracer) mode:=$(or $(MODE),tt) ctrl_algo:=$(or $(CTRL),LATTICE) localize:=$(or $(LOCALIZE),false) oracle:=$(or $(ORACLE),false) trajectory_type:=$(or $(TRAJ),minimum_curvature) max_throttle:=$(or $(MAX_THROTTLE),0.45) launch_bridge:=$(or $(BRIDGE),true) launch_foxglove:=$(or $(FOXGLOVE),true)"; \
+	fi
+
+autodrive_test: ## Run closed-loop AutoDRIVE adapter integration test (no Unity binary required)
+	@if [ -f /opt/ros/humble/setup.bash ]; then \
+		bash -c "source /opt/ros/humble/setup.bash && source out/install/setup.bash && python3 scripts/tests/test_autodrive_adapter.py"; \
+	else \
+		docker compose exec -T -e DISPLAY= -u $(USER) $(SERVICE) bash -c "source /opt/ros/humble/setup.bash && source out/install/setup.bash && python3 scripts/tests/test_autodrive_adapter.py"; \
 	fi

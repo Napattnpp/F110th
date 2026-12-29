@@ -1,0 +1,31 @@
+<?xml version="1.0"?>
+<?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
+<package format="3">
+  <name>autodrive_f110th_adapter</name>
+  <version>0.2.0</version>
+  <description>Adapter bridging AutoDRIVE RoboRacer topics to the F110th ROS 2 stack (AckermannDriveStamped, /scan, /imu/data_raw, /odom, /ego_racecar/odom, collision telemetry).</description>
+  <maintainer email="napat@f110th.local">Napat</maintainer>
+  <license>MIT</license>
+
+  <exec_depend>rclpy</exec_depend>
+  <exec_depend>std_msgs</exec_depend>
+  <exec_depend>geometry_msgs</exec_depend>
+  <exec_depend>sensor_msgs</exec_depend>
+  <exec_depend>nav_msgs</exec_depend>
+  <exec_depend>ackermann_msgs</exec_depend>
+  <exec_depend>tf2_ros</exec_depend>
+  <exec_depend>autodrive_roboracer</exec_depend>
+  <exec_depend>race_bringup</exec_depend>
+  <exec_depend>global_planner</exec_depend>
+  <exec_depend>sector_tuner</exec_depend>
+  <exec_depend>frenet_odom_republisher</exec_depend>
+  <exec_depend>state_estimation</exec_depend>
+  <exec_depend>controller</exec_depend>
+  <exec_depend>robot_localization</exec_depend>
+  <exec_depend>slam_toolbox</exec_depend>
+  <exec_depend>foxglove_bridge</exec_depend>
+
+  <export>
+    <build_type>ament_python</build_type>
+  </export>
+</package>
