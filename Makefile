@@ -8,7 +8,7 @@ ORIGINAL_XAUTHORITY := $(XAUTHORITY)
 -include .env
 export
 
-.PHONY: help setup bootstrap configure build up attach stop clean push prune tuner optimize start_line benchmark monitor profile init_map finish_map clean_map clean_web map_status map_pipeline hardware_check network_check preflight check_map latency_check record sysid evaluate pf_benchmark diagnose verify_h2h fuzz_h2h fuzz_q2 eval_h2h autodrive_map autodrive_race autodrive_test
+.PHONY: help setup bootstrap configure build up attach stop clean push prune tuner optimize start_line benchmark monitor profile init_map finish_map clean_map clean_web map_status map_pipeline hardware_check network_check preflight check_map latency_check record sysid evaluate pf_benchmark diagnose verify_h2h fuzz_h2h fuzz_q2 eval_h2h autodrive_map autodrive_race autodrive_test sim race
 
 ifneq ($(wildcard /.dockerenv),)
     PYTHON := python3
@@ -214,12 +214,18 @@ finish_map: ## Save SLAM map and organize into 4-subfolder assets: make finish_m
 	fi
 
 ##@ 🏎️ Race Operations & Telemetry
-pitlane: ## Launch interactive 4-pane trackside tmux pitlane dashboard: make pitlane [MAP=ifac_roboracer] [SIM=false|true] [TRAJ=iqp|sp|centerline] [OPP=false|true] [ORACLE=false|true] [MODE=h2h|qual|tt] [CTRL=LATTICE|MPPI|MAP|PP] [REALISTIC=true|false] [PRESET=SLIPPERY|MEDIUM|GRIPPY] [MU=0.60]
+pitlane: ## Launch 4-pane pitlane dashboard (defaults: CTRL=LATTICE, LOCALIZER=pf, TRAJ=iqp, MODE=h2h, REALISTIC=true): make pitlane [MAP=ifac_roboracer] [TRAJ=iqp|sp|cl] [MODE=h2h|qual|tt] [OPP=true] [LOCALIZER=pf|amcl]
 	@if [ -f /.dockerenv ] || [ "$$(uname -s)" = "Linux" ]; then \
-		bash scripts/race/pitlane_session.sh "$(or $(MAP),ifac_roboracer)" "$(SIM)" "$(OPP)" "$(OPP_TRAJ)" "$(OPP_SPEED)" "$(TRAJ)" "$(ORACLE)" "$(MODE)" "$(CTRL)" "$(REALISTIC)" "$(MU)" "$(PRESET)"; \
+		bash scripts/race/pitlane_session.sh "$(or $(MAP),ifac_roboracer)" "$(SIM)" "$(OPP)" "$(OPP_TRAJ)" "$(OPP_SPEED)" "$(TRAJ)" "$(ORACLE)" "$(MODE)" "$(CTRL)" "$(REALISTIC)" "$(MU)" "$(PRESET)" "$(LOCALIZER)"; \
 	else \
-		docker compose exec -e CYCLONEDDS_URI="file:///etc/cyclonedds.xml" -it -u $(USER) $(SERVICE) bash scripts/race/pitlane_session.sh "$(or $(MAP),ifac_roboracer)" "$(SIM)" "$(OPP)" "$(OPP_TRAJ)" "$(OPP_SPEED)" "$(TRAJ)" "$(ORACLE)" "$(MODE)" "$(CTRL)" "$(REALISTIC)" "$(MU)" "$(PRESET)"; \
+		docker compose exec -e CYCLONEDDS_URI="file:///etc/cyclonedds.xml" -it -u $(USER) $(SERVICE) bash scripts/race/pitlane_session.sh "$(or $(MAP),ifac_roboracer)" "$(SIM)" "$(OPP)" "$(OPP_TRAJ)" "$(OPP_SPEED)" "$(TRAJ)" "$(ORACLE)" "$(MODE)" "$(CTRL)" "$(REALISTIC)" "$(MU)" "$(PRESET)" "$(LOCALIZER)"; \
 	fi
+
+sim: ## Launch 2D Gym sim pitlane (defaults: LATTICE, iqp, h2h, realistic): make sim [MAP=ifac_roboracer] [TRAJ=iqp|sp|cl] [OPP=true] [MODE=h2h|qual|tt]
+	@$(MAKE) pitlane SIM=true $(if $(MAP),MAP=$(MAP),) $(if $(TRAJ),TRAJ=$(TRAJ),) $(if $(MODE),MODE=$(MODE),) $(if $(OPP),OPP=$(OPP),) $(if $(CTRL),CTRL=$(CTRL),) $(if $(ORACLE),ORACLE=$(ORACLE),) $(if $(REALISTIC),REALISTIC=$(REALISTIC),) $(if $(PRESET),PRESET=$(PRESET),) $(if $(MU),MU=$(MU),) $(if $(OPP_TRAJ),OPP_TRAJ=$(OPP_TRAJ),) $(if $(OPP_SPEED),OPP_SPEED=$(OPP_SPEED),)
+
+race: ## Launch real-car ORIN1 pitlane (defaults: SynPF, LATTICE, iqp, h2h): make race [MAP=ifac_roboracer] [TRAJ=iqp|sp|cl] [LOCALIZER=pf|amcl]
+	@$(MAKE) pitlane SIM=false $(if $(MAP),MAP=$(MAP),) $(if $(TRAJ),TRAJ=$(TRAJ),) $(if $(MODE),MODE=$(MODE),) $(if $(CTRL),CTRL=$(CTRL),) $(if $(LOCALIZER),LOCALIZER=$(LOCALIZER),)
 
 profile: ## View or switch active racecar profile: make profile [CAR=ORIN1|SIM]
 	@if [ -n "$(CAR)" ]; then \
@@ -349,11 +355,11 @@ autodrive_map: ## Launch AutoDRIVE SLAM mapping stack: make autodrive_map [BRIDG
 		docker compose exec -T -e DISPLAY= -u $(USER) $(SERVICE) bash -c "source /opt/ros/humble/setup.bash && source out/install/setup.bash && ros2 launch autodrive_f110th_adapter autodrive_mapping.launch.py launch_bridge:=$(or $(BRIDGE),true) launch_ftg:=$(or $(FTG),false) launch_foxglove:=$(or $(FOXGLOVE),true) max_throttle:=$(or $(MAX_THROTTLE),0.15)"; \
 	fi
 
-autodrive_race: ## Launch AutoDRIVE autonomous racing stack: make autodrive_race [MAP=ifac_roboracer] [MODE=tt|h2h] [CTRL=LATTICE] [LOCALIZE=false] [LOCALIZER=amcl|synpf] [ORACLE=false] [TRAJ=minimum_curvature] [MAX_THROTTLE=0.25] [BRIDGE=true] [FOXGLOVE=true] [GHOST=false] [GHOST_SPEED=0.45] [VIRTUAL_OBS=''] [STRESS=false]
+autodrive_race: ## Launch AutoDRIVE racing stack (defaults: MAP=autodrive1, LOCALIZER=synpf, CTRL=LATTICE): make autodrive_race [MAP=autodrive1] [MODE=tt|h2h] [CTRL=LATTICE] [LOCALIZE=false] [LOCALIZER=synpf|amcl] [ORACLE=false] [TRAJ=minimum_curvature] [MAX_THROTTLE=0.25] [BRIDGE=true] [FOXGLOVE=true] [GHOST=false] [GHOST_SPEED=0.45] [VIRTUAL_OBS=''] [STRESS=false]
 	@if [ -f /opt/ros/humble/setup.bash ]; then \
-		bash -c "source /opt/ros/humble/setup.bash && source out/install/setup.bash && ros2 launch autodrive_f110th_adapter autodrive_race.launch.py map_name:=$(or $(MAP),ifac_roboracer) mode:=$(or $(MODE),tt) ctrl_algo:=$(or $(CTRL),LATTICE) localize:=$(or $(LOCALIZE),false) localizer:=$(or $(LOCALIZER),amcl) oracle:=$(or $(ORACLE),false) trajectory_type:=$(or $(TRAJ),minimum_curvature) max_throttle:=$(or $(MAX_THROTTLE),0.25) launch_bridge:=$(or $(BRIDGE),true) launch_foxglove:=$(or $(FOXGLOVE),true) ghost_opponent_enable:=$(or $(GHOST),false) ghost_opponent_speed_scale:=$(or $(GHOST_SPEED),0.45) $(if $(VIRTUAL_OBS),virtual_obstacles_json:='$(VIRTUAL_OBS)',) stress_enable:=$(or $(STRESS),false)"; \
+		bash -c "source /opt/ros/humble/setup.bash && source out/install/setup.bash && ros2 launch autodrive_f110th_adapter autodrive_race.launch.py map_name:=$(or $(MAP),autodrive1) mode:=$(or $(MODE),tt) ctrl_algo:=$(or $(CTRL),LATTICE) localize:=$(or $(LOCALIZE),false) localizer:=$(or $(LOCALIZER),synpf) oracle:=$(or $(ORACLE),false) trajectory_type:=$(or $(TRAJ),minimum_curvature) max_throttle:=$(or $(MAX_THROTTLE),0.25) launch_bridge:=$(or $(BRIDGE),true) launch_foxglove:=$(or $(FOXGLOVE),true) ghost_opponent_enable:=$(or $(GHOST),false) ghost_opponent_speed_scale:=$(or $(GHOST_SPEED),0.45) $(if $(VIRTUAL_OBS),virtual_obstacles_json:='$(VIRTUAL_OBS)',) stress_enable:=$(or $(STRESS),false)"; \
 	else \
-		docker compose exec -T -e DISPLAY= -u $(USER) $(SERVICE) bash -c "source /opt/ros/humble/setup.bash && source out/install/setup.bash && ros2 launch autodrive_f110th_adapter autodrive_race.launch.py map_name:=$(or $(MAP),ifac_roboracer) mode:=$(or $(MODE),tt) ctrl_algo:=$(or $(CTRL),LATTICE) localize:=$(or $(LOCALIZE),false) localizer:=$(or $(LOCALIZER),amcl) oracle:=$(or $(ORACLE),false) trajectory_type:=$(or $(TRAJ),minimum_curvature) max_throttle:=$(or $(MAX_THROTTLE),0.25) launch_bridge:=$(or $(BRIDGE),true) launch_foxglove:=$(or $(FOXGLOVE),true) ghost_opponent_enable:=$(or $(GHOST),false) ghost_opponent_speed_scale:=$(or $(GHOST_SPEED),0.45) $(if $(VIRTUAL_OBS),virtual_obstacles_json:='$(VIRTUAL_OBS)',) stress_enable:=$(or $(STRESS),false)"; \
+		docker compose exec -T -e DISPLAY= -u $(USER) $(SERVICE) bash -c "source /opt/ros/humble/setup.bash && source out/install/setup.bash && ros2 launch autodrive_f110th_adapter autodrive_race.launch.py map_name:=$(or $(MAP),autodrive1) mode:=$(or $(MODE),tt) ctrl_algo:=$(or $(CTRL),LATTICE) localize:=$(or $(LOCALIZE),false) localizer:=$(or $(LOCALIZER),synpf) oracle:=$(or $(ORACLE),false) trajectory_type:=$(or $(TRAJ),minimum_curvature) max_throttle:=$(or $(MAX_THROTTLE),0.25) launch_bridge:=$(or $(BRIDGE),true) launch_foxglove:=$(or $(FOXGLOVE),true) ghost_opponent_enable:=$(or $(GHOST),false) ghost_opponent_speed_scale:=$(or $(GHOST_SPEED),0.45) $(if $(VIRTUAL_OBS),virtual_obstacles_json:='$(VIRTUAL_OBS)',) stress_enable:=$(or $(STRESS),false)"; \
 	fi
 
 autodrive_test: ## Run closed-loop AutoDRIVE adapter integration test (no Unity binary required)

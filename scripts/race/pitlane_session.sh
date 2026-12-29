@@ -45,6 +45,7 @@ else
 fi
 SIM_MU="${11:-}"
 SIM_PRESET_INPUT="${12:-}"
+LOCALIZER="${13:-}"
 if [ -n "${SIM_PRESET_INPUT}" ]; then
     SIM_PRESET=$(echo "${SIM_PRESET_INPUT}" | tr '[:upper:]' '[:lower:]')
 else
@@ -136,8 +137,10 @@ if [ "${SIM_MODE}" = "true" ]; then
     tmux send-keys -t "${SESSION_NAME}:1.1" "${BASE_COMMENT}" C-m
     tmux send-keys -t "${SESSION_NAME}:1.1" "${BASE_CMD}"
 else
-    tmux send-keys -t "${SESSION_NAME}:1.1" "# 1. Base Bringup (Sensors, Localization, ${TRAJ_TYPE}, oracle=${ORACLE_MODE})" C-m
-    tmux send-keys -t "${SESSION_NAME}:1.1" "ros2 launch race_bringup base_launch.py sim:=${SIM_MODE} map_name:=${MAP_NAME} trajectory_type:=${TRAJ_TYPE}"
+    BASE_CMD="ros2 launch race_bringup base_launch.py sim:=${SIM_MODE} map_name:=${MAP_NAME} trajectory_type:=${TRAJ_TYPE}"
+    [ -n "${LOCALIZER}" ] && BASE_CMD="${BASE_CMD} localize_method:=${LOCALIZER}"
+    tmux send-keys -t "${SESSION_NAME}:1.1" "# 1. Base Bringup (Sensors, Localization=${LOCALIZER:-pf}, ${TRAJ_TYPE}, oracle=${ORACLE_MODE})" C-m
+    tmux send-keys -t "${SESSION_NAME}:1.1" "${BASE_CMD}"
 fi
 
 # Pre-populate Pane 3 (Top-Right): Race Mode (head_to_head / qualifying / timetrials)

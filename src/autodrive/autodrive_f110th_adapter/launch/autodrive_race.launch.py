@@ -21,12 +21,12 @@ def generate_launch_description():
     pkg_bringup = get_package_share_directory('race_bringup')
     pkg_adapter = get_package_share_directory('autodrive_f110th_adapter')
 
-    map_name_arg = DeclareLaunchArgument('map_name', default_value='ifac_roboracer')
+    map_name_arg = DeclareLaunchArgument('map_name', default_value='autodrive1')
     trajectory_type_arg = DeclareLaunchArgument('trajectory_type', default_value='minimum_curvature')
     mode_arg = DeclareLaunchArgument('mode', default_value='tt', description='Racing mode: tt | h2h')
     ctrl_algo_arg = DeclareLaunchArgument('ctrl_algo', default_value='LATTICE')
     localize_arg = DeclareLaunchArgument('localize', default_value='false')
-    localizer_arg = DeclareLaunchArgument('localizer', default_value='amcl', description='Localizer when localize:=true: amcl | synpf')
+    localizer_arg = DeclareLaunchArgument('localizer', default_value='synpf', description='Localizer when localize:=true: synpf | amcl')
     oracle_arg = DeclareLaunchArgument('oracle', default_value='false')
     max_throttle_arg = DeclareLaunchArgument('max_throttle', default_value='0.25')
     launch_bridge_arg = DeclareLaunchArgument('launch_bridge', default_value='true')
@@ -156,6 +156,13 @@ def generate_launch_description():
     localize_group = GroupAction(
         condition=IfCondition(LaunchConfiguration('localize')),
         actions=[
+            Node(
+                package='state_estimation',
+                executable='lidar_odom_node',
+                name='lidar_odom_node',
+                output='screen',
+                parameters=[{'laser_offset_x': 0.165, 'use_sim_time': False}],
+            ),
             Node(
                 package='robot_localization',
                 executable='ekf_node',

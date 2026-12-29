@@ -129,8 +129,8 @@ def generate_launch_description():
     )
     localize_method_arg = DeclareLaunchArgument(
         'localize_method',
-        default_value='amcl',
-        description="Localization method: 'amcl' (Adaptive Monte Carlo) / 'pf' (Particle Filter) / 'cartographer'"
+        default_value='pf',
+        description="Localization method: 'pf' (SynPF, default) / 'amcl' (fallback) / 'cartographer'"
     )
 
     trajectory_type_arg = DeclareLaunchArgument(

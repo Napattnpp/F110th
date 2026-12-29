@@ -24,6 +24,9 @@ setup(
     license='MIT',
     tests_require=['pytest'],
     entry_points={
-        'console_scripts': ['carstate_node = state_estimation.carstate_node:main'],
+        'console_scripts': [
+            'carstate_node = state_estimation.carstate_node:main',
+            'lidar_odom_node = state_estimation.lidar_odom_node:main',
+        ],
     },
 )

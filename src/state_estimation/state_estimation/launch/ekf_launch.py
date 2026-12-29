@@ -31,6 +31,19 @@ def generate_launch_description():
         default_value=os.path.join(pkg_state_estimation, 'config', 'ekf.yaml'),
         description='Descriptions for EKF configurations'
     )
+    use_sim_time_la = DeclareLaunchArgument(
+        'use_sim_time',
+        default_value='False',
+        description='Use simulation clock'
+    )
+
+    lidar_odom_node = launch_ros.actions.Node(
+        package='state_estimation',
+        executable='lidar_odom_node',
+        name='lidar_odom_node',
+        output='screen',
+        parameters=[{'laser_offset_x': 0.165, 'use_sim_time': LaunchConfiguration('use_sim_time')}],
+    )
 
     ekf_node = launch_ros.actions.Node(
         package='robot_localization',
@@ -43,5 +56,7 @@ def generate_launch_description():
 
     return LaunchDescription([
         ekf_config_la,
+        use_sim_time_la,
+        lidar_odom_node,
         ekf_node
     ])
