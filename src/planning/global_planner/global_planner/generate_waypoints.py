@@ -628,7 +628,7 @@ def process_map(map_rel_path):
             show_plots_=False,
             filter_kernel_size_=3,
             required_laps_=1,
-            reverse_mapping_=False,
+            reverse_mapping_=configured_reverse_mapping,
             s_reg_=configured_s_reg,
             stepsize_reg_=configured_stepsize_reg,
             curvlim_=configured_curvlim,
@@ -664,6 +664,7 @@ def process_map(map_rel_path):
     configured_s_reg = None
     configured_stepsize_reg = None
     configured_curvlim = None
+    configured_reverse_mapping = False
     if params_file.exists():
         try:
             with open(params_file, 'r') as f:
@@ -687,6 +688,11 @@ def process_map(map_rel_path):
                 elif 'curvlim' in pdata:
                     configured_curvlim = float(pdata['curvlim'])
 
+                if 'reverse_mapping' in ros_params:
+                    configured_reverse_mapping = bool(ros_params['reverse_mapping'])
+                elif 'reverse_mapping' in pdata:
+                    configured_reverse_mapping = bool(pdata['reverse_mapping'])
+
                 param_str = f"safety_width={configured_sw}m, safety_width_sp={configured_sw_sp}m"
                 if configured_s_reg is not None:
                     param_str += f", s_reg={configured_s_reg}"
@@ -694,6 +700,8 @@ def process_map(map_rel_path):
                     param_str += f", stepsize_reg={configured_stepsize_reg}m"
                 if configured_curvlim is not None:
                     param_str += f", curvlim={configured_curvlim}rad/m"
+                if configured_reverse_mapping:
+                    param_str += f", reverse_mapping={configured_reverse_mapping}"
                 log_print(f"[INFO] Using {config_source} config ({params_file.name}): {param_str}")
         except Exception as e:
             log_print(f"[WARN] Could not parse {params_file.name}: {e}")
