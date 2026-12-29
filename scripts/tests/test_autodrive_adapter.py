@@ -553,6 +553,114 @@ def _run_virtual_obs_and_amcl_check() -> int:
         rclpy.shutdown()
 
 
+def _run_stress_check() -> int:
+    """Verify adversarial STRESS=true LiDAR noise/dropout, gyro bias, and actuation delay queue."""
+    from autodrive_f110th_adapter.adapter_node import AutoDriveF110thAdapter
+
+    remaps = [
+        "--ros-args",
+        "-r", "/drive:=/_st_test/drive",
+        "-r", "/autodrive/roboracer_1/lidar:=/_st_test/lidar",
+        "-r", "/autodrive/roboracer_1/imu:=/_st_test/imu",
+        "-r", "/autodrive/roboracer_1/ips:=/_st_test/ips",
+        "-r", "/autodrive/roboracer_1/left_encoder:=/_st_test/left_enc",
+        "-r", "/autodrive/roboracer_1/right_encoder:=/_st_test/right_enc",
+        "-r", "/autodrive/roboracer_1/speed:=/_st_test/speed",
+        "-r", "/autodrive/roboracer_1/collision_count:=/_st_test/coll",
+        "-r", "/autodrive/roboracer_1/throttle_command:=/_st_test/throttle",
+        "-r", "/autodrive/roboracer_1/steering_command:=/_st_test/steering",
+        "-r", "/scan:=/_st_test/scan",
+        "-r", "/odom:=/_st_test/odom",
+        "-r", "/ego_racecar/odom:=/_st_test/gt_odom",
+        "-r", "/imu/data_raw:=/_st_test/imu_raw",
+        "-r", "/vesc/sensors/imu/raw:=/_st_test/vesc_imu",
+        "-r", "/sim/ego_collision:=/_st_test/ego_coll",
+        "-r", "/sim/collision_source:=/_st_test/coll_src",
+        "-p", "publish_static_tf:=false",
+        "-p", "publish_odom_tf:=false",
+        "-p", "use_ground_truth_odom:=true",
+        "-p", "stress_enable:=true",
+        "-p", "stress_delay_ms:=120.0",
+        "-p", "stress_lidar_dropout:=0.10",
+        "-p", "stress_lidar_noise_std:=0.05",
+        "-p", "stress_gyro_bias:=0.05",
+        "-p", "stress_seed:=7",
+    ]
+    rclpy.init(args=remaps)
+    adapter = AutoDriveF110thAdapter()
+    probe = Node("autodrive_stress_probe")
+    ad_qos = _autodrive_qos()
+
+    drive_pub = probe.create_publisher(AckermannDriveStamped, "/_st_test/drive", 10)
+    lidar_pub = probe.create_publisher(LaserScan, "/_st_test/lidar", ad_qos)
+    imu_pub = probe.create_publisher(Imu, "/_st_test/imu", ad_qos)
+    speed_pub = probe.create_publisher(Float32, "/_st_test/speed", ad_qos)
+
+    got_scans: List[LaserScan] = []
+    got_imus: List[Imu] = []
+    got_throttles: List[Tuple[float, float]] = []
+    t0 = time.monotonic()
+
+    probe.create_subscription(LaserScan, "/_st_test/scan", lambda m: got_scans.append(m), 10)
+    probe.create_subscription(Imu, "/_st_test/imu_raw", lambda m: got_imus.append(m), 10)
+    probe.create_subscription(
+        Float32,
+        "/_st_test/throttle",
+        lambda m: got_throttles.append((time.monotonic() - t0, float(m.data))),
+        ad_qos,
+    )
+
+    executor = SingleThreadedExecutor()
+    executor.add_node(adapter)
+    executor.add_node(probe)
+    try:
+        while time.monotonic() - t0 < 0.35:
+            stamp = probe.get_clock().now().to_msg()
+            spd = Float32(); spd.data = 0.2
+            speed_pub.publish(spd)
+            cmd = AckermannDriveStamped()
+            cmd.header.stamp = stamp
+            cmd.drive.speed = 3.0
+            cmd.drive.steering_angle = 0.2
+            drive_pub.publish(cmd)
+            imu = Imu(); imu.header.stamp = stamp; imu.orientation.w = 1.0; imu.angular_velocity.z = 0.0
+            imu_pub.publish(imu)
+            sc = LaserScan()
+            sc.header.stamp = stamp; sc.header.frame_id = "lidar"
+            sc.angle_min = -2.35619; sc.angle_max = 2.35619; sc.angle_increment = 4.71238 / 1080.0
+            sc.range_min = 0.06; sc.range_max = 10.0
+            sc.ranges = [3.0] * 1000 + [float("inf")] * 81
+            lidar_pub.publish(sc)
+            executor.spin_once(timeout_sec=0.015)
+
+        # Verify: (1) early throttle (<80ms) held at 0 by 120ms delay, later (>160ms) > 0.05
+        early_t = [v for ts, v in got_throttles if ts < 0.08]
+        late_t = [v for ts, v in got_throttles if ts > 0.16]
+        delay_ok = bool(early_t) and all(abs(v) < 1e-6 for v in early_t) and bool(late_t) and max(late_t) > 0.05
+
+        # Verify: (2) LiDAR dropout + noise on finite beams while preserving tail +inf
+        scan_ok = False
+        if got_scans:
+            r = got_scans[-1].ranges
+            dropped = sum(1 for x in r[:1000] if math.isinf(x))
+            perturbed = sum(1 for x in r[:1000] if math.isfinite(x) and abs(x - 3.0) > 1e-4)
+            tail_inf = all(math.isinf(x) for x in r[1000:])
+            scan_ok = (30 <= dropped <= 200) and (perturbed > 500) and tail_inf
+
+        # Verify: (3) Gyro bias applied (+0.05 rad/s)
+        gyro_ok = bool(got_imus) and abs(got_imus[-1].angular_velocity.z - 0.05) < 1e-3
+
+        print(
+            f"STRESS_DETAIL: delay_ok={delay_ok}, scan_ok={scan_ok}, gyro_ok={gyro_ok}"
+        )
+        return 0 if (delay_ok and scan_ok and gyro_ok) else 1
+    finally:
+        executor.shutdown()
+        probe.destroy_node()
+        adapter.destroy_node()
+        rclpy.shutdown()
+
+
 def _detect_running_stack(timeout_s: float = 1.2) -> bool:
     """Return True if autodrive_f110th_adapter is already active on the ROS graph."""
     probe = Node("autodrive_stack_detector")
@@ -629,12 +737,19 @@ def main() -> int:
         action="store_true",
         help="Internal mode: run virtual Q2 obstacle ray-casting, REP-117 +inf, and AMCL init check",
     )
+    parser.add_argument(
+        "--stress-only",
+        action="store_true",
+        help="Internal mode: verify adversarial STRESS=true delay, LiDAR dropout/noise, and gyro bias",
+    )
     args = parser.parse_args()
 
     if args.watchdog_only:
         return _run_watchdog_only()
     if args.virtual_obs_only:
         return _run_virtual_obs_and_amcl_check()
+    if args.stress_only:
+        return _run_stress_check()
 
     rclpy.init()
     launched_proc: Optional[subprocess.Popen] = None
@@ -862,8 +977,25 @@ def main() -> int:
         print(f"[FAIL] {msg}")
         failed_checks.append(msg)
 
+    # ---- Check 7: Adversarial Sim2Real fault injection (STRESS=true) ----
+    st_res = subprocess.run(
+        [sys.executable, os.path.abspath(__file__), "--stress-only"],
+        env=wd_env,
+        capture_output=True,
+        text=True,
+        timeout=15.0,
+    )
+    st_detail = (st_res.stdout or "").strip().splitlines()
+    st_summary = st_detail[-1] if st_detail else (st_res.stderr or "").strip()
+    if st_res.returncode == 0:
+        print(f"[PASS] Adversarial Sim2Real stress ({st_summary})")
+    else:
+        msg = f"Adversarial Sim2Real stress failed (rc={st_res.returncode}): {st_summary}"
+        print(f"[FAIL] {msg}")
+        failed_checks.append(msg)
+
     if not failed_checks:
-        print("[AUTODRIVE ADAPTER PASS] All 6 checks passed.")
+        print("[AUTODRIVE ADAPTER PASS] All 7 checks passed.")
         return 0
 
     print(f"[AUTODRIVE ADAPTER FAIL] {len(failed_checks)} check(s) failed:")

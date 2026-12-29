@@ -34,6 +34,7 @@ from sensor_msgs.msg import Imu, JointState, LaserScan
 from std_msgs.msg import Bool, Float32, Int32, String
 from tf2_ros import StaticTransformBroadcaster, TransformBroadcaster
 import json
+from collections import deque
 import numpy as np
 
 
@@ -160,6 +161,14 @@ class AutoDriveF110thAdapter(Node):
         self.declare_parameter('ghost_opponent_start_s', 8.0)
         self.declare_parameter('ghost_opponent_length', 0.55)
         self.declare_parameter('ghost_opponent_width', 0.30)
+        # Adversarial Sim2Real fault-injection parameters (all 0/False by default)
+        self.declare_parameter('stress_enable', False)
+        self.declare_parameter('stress_delay_ms', 35.0)
+        self.declare_parameter('stress_lidar_dropout', 0.05)
+        self.declare_parameter('stress_lidar_noise_std', 0.03)
+        self.declare_parameter('stress_enc_scale_bias', 0.08)
+        self.declare_parameter('stress_gyro_bias', 0.02)
+        self.declare_parameter('stress_seed', 42)
         self.declare_parameter('publish_static_tf', True)
         self.declare_parameter('publish_odom_tf', True)
         self.declare_parameter('publish_map_tf', True)
@@ -188,6 +197,15 @@ class AutoDriveF110thAdapter(Node):
         self.ghost_opponent_start_s = float(self.get_parameter('ghost_opponent_start_s').value)
         self.ghost_opponent_length = float(self.get_parameter('ghost_opponent_length').value)
         self.ghost_opponent_width = float(self.get_parameter('ghost_opponent_width').value)
+        self.stress_enable = bool(self.get_parameter('stress_enable').value)
+        self.stress_delay_s = max(0.0, float(self.get_parameter('stress_delay_ms').value) * 1e-3)
+        self.stress_lidar_dropout = _clamp(float(self.get_parameter('stress_lidar_dropout').value), 0.0, 0.5)
+        self.stress_lidar_noise_std = max(0.0, float(self.get_parameter('stress_lidar_noise_std').value))
+        self.stress_enc_scale_bias = float(self.get_parameter('stress_enc_scale_bias').value)
+        self.stress_gyro_bias = float(self.get_parameter('stress_gyro_bias').value)
+        self._stress_rng = np.random.default_rng(int(self.get_parameter('stress_seed').value))
+        self._cmd_delay_queue = deque()  # (release_time_sec, throttle, steering)
+        self._last_delayed_cmd = (0.0, 0.0)
         self._virtual_obstacles = []
         raw_obs_json = str(self.get_parameter('virtual_obstacles_json').value or '').strip()
         if raw_obs_json:
@@ -237,6 +255,7 @@ class AutoDriveF110thAdapter(Node):
         self.create_subscription(AckermannDriveStamped, '/drive', self._on_drive, 10)
         if self.auto_init_amcl:
             self.create_subscription(PoseWithCovarianceStamped, '/amcl_pose', self._on_amcl_pose, 10)
+            self.create_subscription(Odometry, '/pf/pose/odom', self._on_pf_pose, 10)
         if self.ghost_opponent_enable:
             self.create_subscription(WpntArray, '/global_waypoints', self._on_global_wpnts, 10)
 
@@ -325,7 +344,8 @@ class AutoDriveF110thAdapter(Node):
             f'AutoDRIVE <-> F110th adapter started '
             f'(max_steer={self.max_steer_rad:.3f} rad, max_throttle={self.max_throttle:.2f}, '
             f'use_sim_speed={self.use_sim_speed}, use_gt_odom={self.use_ground_truth_odom}, '
-            f'publish_odom_tf={self.publish_odom_tf}, publish_map_tf={self.publish_map_tf})'
+            f'publish_odom_tf={self.publish_odom_tf}, publish_map_tf={self.publish_map_tf}, '
+            f'stress={self.stress_enable})'
         )
 
     def _now_sec(self) -> float:
@@ -376,9 +396,14 @@ class AutoDriveF110thAdapter(Node):
         self._last_drive_time = self._now_sec()
 
     def _on_amcl_pose(self, _msg: PoseWithCovarianceStamped) -> None:
-        if not self._amcl_pose_received:
+        if self._amcl_init_sent and not self._amcl_pose_received:
             self._amcl_pose_received = True
             self.get_logger().info('AMCL confirmed lock on /amcl_pose; releasing actuator hold.')
+
+    def _on_pf_pose(self, _msg: Odometry) -> None:
+        if self._amcl_init_sent and not self._amcl_pose_received:
+            self._amcl_pose_received = True
+            self.get_logger().info('SynPF confirmed lock on /pf/pose/odom; releasing actuator hold.')
 
     def _on_global_wpnts(self, msg: WpntArray) -> None:
         if not msg.wpnts or self._ghost_wpnts:
@@ -488,8 +513,27 @@ class AutoDriveF110thAdapter(Node):
                     self._publish_collision_state(now)
 
             out.ranges = ranges_np.astype(np.float32).tolist()
+        elif self.stress_enable and len(msg.ranges) > 0:
+            ranges_np = np.asarray(msg.ranges, dtype=np.float64).copy()
+            out.ranges = ranges_np.astype(np.float32).tolist()
         else:
             out.ranges = msg.ranges
+
+        # Adversarial Sim2Real LiDAR stress: Gaussian range noise + random beam dropout
+        # Preserves REP-117 +inf on open-corridor beams (only perturbs finite hits)
+        if self.stress_enable and len(out.ranges) > 0:
+            r_arr = np.asarray(out.ranges, dtype=np.float64)
+            finite_mask = np.isfinite(r_arr) & (r_arr >= r_min) & (r_arr <= r_max)
+            if self.stress_lidar_noise_std > 0.0 and np.any(finite_mask):
+                r_arr[finite_mask] = np.clip(
+                    r_arr[finite_mask] + self._stress_rng.normal(0.0, self.stress_lidar_noise_std, int(np.sum(finite_mask))),
+                    r_min,
+                    r_max,
+                )
+            if self.stress_lidar_dropout > 0.0 and np.any(finite_mask):
+                drop_mask = finite_mask & (self._stress_rng.random(r_arr.size) < self.stress_lidar_dropout)
+                r_arr[drop_mask] = np.inf
+            out.ranges = r_arr.astype(np.float32).tolist()
         out.intensities = msg.intensities
         self.scan_pub.publish(out)
 
@@ -527,7 +571,9 @@ class AutoDriveF110thAdapter(Node):
         out.orientation_covariance = msg.orientation_covariance
         out.angular_velocity = msg.angular_velocity
         if not self.use_ground_truth_odom:
-            out.angular_velocity.z = float(self._imu_yaw_rate)
+            out.angular_velocity.z = float(self._imu_yaw_rate + (self.stress_gyro_bias if self.stress_enable else 0.0))
+        elif self.stress_enable:
+            out.angular_velocity.z = float(raw_vyaw + self.stress_gyro_bias)
         out.angular_velocity_covariance = msg.angular_velocity_covariance
         out.linear_acceleration = msg.linear_acceleration
         out.linear_acceleration_covariance = msg.linear_acceleration_covariance
@@ -580,7 +626,7 @@ class AutoDriveF110thAdapter(Node):
                 d_theta = avg_enc - self._prev_avg_enc
                 # Guard against simulator reset jumps
                 if abs(d_theta) < 50.0:
-                    ds = d_theta * self.wheel_radius
+                    ds = d_theta * self.wheel_radius * (1.0 + self.stress_enc_scale_bias if self.stress_enable else 1.0)
                     raw_speed = _clamp(ds / dt, -15.0, 15.0)
                     self._enc_speed = 0.6 * self._enc_speed + 0.4 * raw_speed
                     self._odom_x += ds * math.cos(self._odom_yaw)
@@ -723,6 +769,8 @@ class AutoDriveF110thAdapter(Node):
         # ADR-005 Fail-Fast watchdog: stop if /drive is stale or never received
         if self._last_drive_time is None or (now - self._last_drive_time) > self.cmd_timeout_s:
             self._speed_integral = 0.0
+            self._cmd_delay_queue.clear()
+            self._last_delayed_cmd = (0.0, 0.0)
             self._publish_actuators(0.0, 0.0)
             return
 
@@ -750,7 +798,14 @@ class AutoDriveF110thAdapter(Node):
             throttle_raw = self.k_ff * self._target_speed + self.k_p * err + self.k_i * self._speed_integral
             throttle_cmd = _clamp(throttle_raw, self.min_throttle, self.max_throttle)
 
-        self._publish_actuators(throttle_cmd, steer_norm)
+        if self.stress_enable and self.stress_delay_s > 0.0:
+            self._cmd_delay_queue.append((now + self.stress_delay_s, throttle_cmd, steer_norm))
+            while self._cmd_delay_queue and self._cmd_delay_queue[0][0] <= now:
+                _, out_t, out_s = self._cmd_delay_queue.popleft()
+                self._last_delayed_cmd = (out_t, out_s)
+            self._publish_actuators(*self._last_delayed_cmd)
+        else:
+            self._publish_actuators(throttle_cmd, steer_norm)
 
     def _publish_actuators(self, throttle: float, steering: float) -> None:
         t_msg = Float32()

@@ -26,6 +26,7 @@ def generate_launch_description():
     mode_arg = DeclareLaunchArgument('mode', default_value='tt', description='Racing mode: tt | h2h')
     ctrl_algo_arg = DeclareLaunchArgument('ctrl_algo', default_value='LATTICE')
     localize_arg = DeclareLaunchArgument('localize', default_value='false')
+    localizer_arg = DeclareLaunchArgument('localizer', default_value='amcl', description='Localizer when localize:=true: amcl | synpf')
     oracle_arg = DeclareLaunchArgument('oracle', default_value='false')
     max_throttle_arg = DeclareLaunchArgument('max_throttle', default_value='0.25')
     launch_bridge_arg = DeclareLaunchArgument('launch_bridge', default_value='true')
@@ -34,6 +35,9 @@ def generate_launch_description():
     ghost_opponent_arg = DeclareLaunchArgument('ghost_opponent_enable', default_value='false')
     ghost_speed_arg = DeclareLaunchArgument('ghost_opponent_speed_scale', default_value='0.45')
     ghost_start_s_arg = DeclareLaunchArgument('ghost_opponent_start_s', default_value='8.0')
+    stress_arg = DeclareLaunchArgument('stress_enable', default_value='false')
+    stress_delay_arg = DeclareLaunchArgument('stress_delay_ms', default_value='35.0')
+    stress_dropout_arg = DeclareLaunchArgument('stress_lidar_dropout', default_value='0.05')
 
     localize_bool = ParameterValue(
         PythonExpression(["'", LaunchConfiguration('localize'), "'.lower() in ('true', '1')"]),
@@ -47,10 +51,19 @@ def generate_launch_description():
         PythonExpression(["'", LaunchConfiguration('ghost_opponent_enable'), "'.lower() in ('true', '1')"]),
         value_type=bool,
     )
+    stress_bool = ParameterValue(
+        PythonExpression(["'", LaunchConfiguration('stress_enable'), "'.lower() in ('true', '1')"]),
+        value_type=bool,
+    )
     map_path = PathJoinSubstitution([pkg_bringup, 'maps', LaunchConfiguration('map_name')])
+    map_yaml_clean = PathJoinSubstitution([
+        pkg_bringup, 'maps', LaunchConfiguration('map_name'), 'clean',
+        PythonExpression(["'", LaunchConfiguration('map_name'), "' + '.yaml'"]),
+    ])
     l1_params = os.path.join(pkg_bringup, 'config', 'SIM', 'l1_params.yaml')
     ekf_config = os.path.join(pkg_bringup, 'config', 'ekf.yaml')
     amcl_config = os.path.join(pkg_adapter, 'config', 'amcl_autodrive.yaml')
+    synpf_config = os.path.join(pkg_adapter, 'config', 'synpf_autodrive.yaml')
 
     autodrive_bridge = Node(
         package='autodrive_roboracer',
@@ -80,6 +93,9 @@ def generate_launch_description():
             'ghost_opponent_enable': ghost_bool,
             'ghost_opponent_speed_scale': LaunchConfiguration('ghost_opponent_speed_scale'),
             'ghost_opponent_start_s': LaunchConfiguration('ghost_opponent_start_s'),
+            'stress_enable': stress_bool,
+            'stress_delay_ms': LaunchConfiguration('stress_delay_ms'),
+            'stress_lidar_dropout': LaunchConfiguration('stress_lidar_dropout'),
         }],
     )
 
@@ -127,7 +143,16 @@ def generate_launch_description():
         ],
     )
 
-    # Realistic AMCL + EKF localization mode (localize:=true)
+    # Realistic localization mode (localize:=true): EKF + (AMCL or SynPF) + carstate_node
+    use_amcl_cond = IfCondition(PythonExpression([
+        "'", LaunchConfiguration('localize'), "'.lower() in ('true', '1') and '",
+        LaunchConfiguration('localizer'), "'.lower() == 'amcl'",
+    ]))
+    use_synpf_cond = IfCondition(PythonExpression([
+        "'", LaunchConfiguration('localize'), "'.lower() in ('true', '1') and '",
+        LaunchConfiguration('localizer'), "'.lower() == 'synpf'",
+    ]))
+
     localize_group = GroupAction(
         condition=IfCondition(LaunchConfiguration('localize')),
         actions=[
@@ -142,9 +167,21 @@ def generate_launch_description():
                 PythonLaunchDescriptionSource(
                     os.path.join(pkg_bringup, 'launch', 'amcl_launch.py')
                 ),
+                condition=use_amcl_cond,
                 launch_arguments={
                     'map_name': LaunchConfiguration('map_name'),
                     'params_file': amcl_config,
+                    'use_sim_time': 'false',
+                }.items(),
+            ),
+            IncludeLaunchDescription(
+                PythonLaunchDescriptionSource(
+                    os.path.join(get_package_share_directory('particle_filter'), 'launch', 'localize_launch.py')
+                ),
+                condition=use_synpf_cond,
+                launch_arguments={
+                    'localize_config': synpf_config,
+                    'map_yaml_path': map_yaml_clean,
                     'use_sim_time': 'false',
                 }.items(),
             ),
@@ -208,6 +245,7 @@ def generate_launch_description():
         mode_arg,
         ctrl_algo_arg,
         localize_arg,
+        localizer_arg,
         oracle_arg,
         max_throttle_arg,
         launch_bridge_arg,
@@ -216,6 +254,9 @@ def generate_launch_description():
         ghost_opponent_arg,
         ghost_speed_arg,
         ghost_start_s_arg,
+        stress_arg,
+        stress_delay_arg,
+        stress_dropout_arg,
         autodrive_bridge,
         adapter_node,
         global_parameters_node,

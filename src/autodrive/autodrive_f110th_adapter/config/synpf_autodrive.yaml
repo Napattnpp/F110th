@@ -1,0 +1,42 @@
+particle_filter:
+  ros__parameters:
+    # AutoDRIVE 3D RoboRacer SynPF (perturbed arc kinematics + CPU CDDT ray-casting)
+    angle_step: 18
+    max_particles: 2500
+    squash_factor: 2.2
+
+    # Sensor model (AutoDRIVE LiDAR: 10 m max, 0.2733 m ahead of rear axle)
+    max_range: 10
+    max_range_px: 200
+    z_short: 0.01
+    z_max: 0.07
+    z_rand: 0.12
+    z_hit: 0.75
+    sigma_hit: 8.0
+    laser_offset_x: 0.2733
+    laser_offset_y: 0.0
+
+    # Motion model (SynPF arc kinematics)
+    motion_model: 'arc'
+    motion_dispersion_x: 0.05
+    motion_dispersion_y: 0.025
+    motion_dispersion_theta: 0.20
+
+    # CPU RangeLibc backend (no CUDA required in general container)
+    range_method: 'cddt'
+    rangelib_variant: 2
+    theta_discretization: 112
+    fine_timing: 0
+    publish_odom: 1
+    viz: 1
+
+    # Topics & frames matching autodrive_race.launch.py
+    scan_topic: '/scan'
+    odometry_topic: '/odometry/filtered'
+    global_frame_id: 'map'
+    odom_frame_id: 'odom'
+    base_frame_id: 'base_link'
+
+    # Racing safety: disable random particle recovery (ERR-LOC-06)
+    enable_recovery: false
+    use_sim_time: false
