@@ -20,12 +20,16 @@ import glob
 import json
 import math
 import os
+import re
+import shutil
 import sqlite3
 import sys
+import tempfile
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 import numpy as np
+import yaml
 from scipy.optimize import least_squares
 from scipy.signal import butter, sosfiltfilt
 
@@ -645,6 +649,99 @@ def _extract_resampled_bag_signals(bag_dir: str, lag_s: float = 0.0, ts: float =
     )
 
 
+def _find_repo_root() -> Path:
+    curr = Path(__file__).resolve().parent
+    for p in [curr] + list(curr.parents):
+        if (p / "src" / "race_bringup").is_dir():
+            return p
+    return Path.cwd()
+
+
+def apply_sysid_to_orin1(
+    target_root: Path,
+    lut_src_csv: str,
+    mu_eff: float,
+    t_delay_s: float,
+) -> Dict[str, str]:
+    """Safely install SysID LUT & update ORIN1/l1_params.yaml with .bak backups."""
+    target_root = Path(target_root)
+    l1_path = target_root / "src" / "race_bringup" / "config" / "ORIN1" / "l1_params.yaml"
+    lut_dir = target_root / "src" / "control" / "steering_lookup" / "cfg"
+    if not l1_path.is_file():
+        raise FileNotFoundError(f"Missing ORIN1 l1_params.yaml: {l1_path}")
+    if not lut_dir.is_dir():
+        raise FileNotFoundError(f"Missing steering_lookup cfg dir: {lut_dir}")
+
+    # Create .bak backups before modifying anything
+    l1_bak = l1_path.with_name(l1_path.name + ".bak")
+    shutil.copy2(l1_path, l1_bak)
+
+    lut_dst = lut_dir / "ORIN1_sysid_pacejka_lookup_table.csv"
+    lut_bak_str = ""
+    if lut_dst.exists() or lut_dst.is_symlink():
+        lut_bak = lut_dst.with_name(lut_dst.name + ".bak")
+        shutil.copy2(lut_dst, lut_bak)
+        lut_bak_str = str(lut_bak)
+    shutil.copy2(lut_src_csv, lut_dst)
+
+    updates = {
+        "LU_table": '"ORIN1_sysid_pacejka"',
+        "lattice_mu_eff": f"{float(mu_eff):.3f}",
+        "lattice_t_delay": f"{float(t_delay_s):.4f}",
+        "mppi_mu_eff": f"{float(mu_eff):.3f}",
+        "mppi_t_delay": f"{float(t_delay_s):.4f}",
+    }
+    text = l1_path.read_text()
+    lines = text.splitlines(keepends=True)
+    updated_keys = set()
+    new_lines = []
+    for line in lines:
+        replaced = False
+        for key, val in updates.items():
+            m = re.match(rf"^(\s*){re.escape(key)}\s*:.*?(?=\s+#|\r?\n|$)(.*)$", line.rstrip("\r\n"))
+            if m:
+                eol = "\n" if line.endswith("\n") else ""
+                indent, tail = m.group(1), m.group(2)
+                new_lines.append(f"{indent}{key}: {val}{tail}{eol}")
+                updated_keys.add(key)
+                replaced = True
+                break
+        if not replaced:
+            new_lines.append(line)
+
+    missing_keys = [k for k in updates if k not in updated_keys]
+    if missing_keys:
+        out_lines = []
+        inserted = False
+        for line in new_lines:
+            out_lines.append(line)
+            if not inserted and re.match(r"^\s*ros__parameters\s*:\s*(#.*)?$", line.rstrip("\r\n")):
+                for k in missing_keys:
+                    out_lines.append(f"    {k}: {updates[k]}\n")
+                inserted = True
+        if not inserted:
+            raise ValueError(f"Could not find 'ros__parameters:' section in {l1_path}")
+        new_lines = out_lines
+
+    l1_path.write_text("".join(new_lines))
+
+    # Re-parse YAML to assert valid syntax and exact written values
+    parsed = yaml.safe_load(l1_path.read_text())
+    rp = parsed["controller"]["ros__parameters"]
+    assert rp["LU_table"] == "ORIN1_sysid_pacejka"
+    assert abs(float(rp["lattice_mu_eff"]) - round(float(mu_eff), 3)) < 1e-6
+    assert abs(float(rp["lattice_t_delay"]) - round(float(t_delay_s), 4)) < 1e-6
+    assert abs(float(rp["mppi_mu_eff"]) - round(float(mu_eff), 3)) < 1e-6
+    assert abs(float(rp["mppi_t_delay"]) - round(float(t_delay_s), 4)) < 1e-6
+
+    return {
+        "l1_params": str(l1_path),
+        "l1_params_bak": str(l1_bak),
+        "lut_csv": str(lut_dst),
+        "lut_csv_bak": lut_bak_str,
+    }
+
+
 def _run_synthetic_self_test(out_dir: str, wheelbase: float, m: float, iz: float) -> int:
     """Generate separate synthetic train + unseen validation bags (mu=0.58, 40ms lag) and verify fidelity gate."""
     ts = 0.02
@@ -707,7 +804,22 @@ def _run_synthetic_self_test(out_dir: str, wheelbase: float, m: float, iz: float
     assert preset == "SLIPPERY", f"Expected SLIPPERY preset, got {preset}"
     assert val_fidelity["fidelity_gate_pass"], f"Unseen val_bag_fidelity gate failed: {val_fidelity}"
     assert os.path.exists(lut_path) and os.path.getsize(lut_path) > 1000
-    print("[PASS] Synthetic SysID + unseen val-bag fidelity gate verified!")
+    # Verify apply_sysid_to_orin1() against a temp copy (never mutates real repo)
+    real_root = _find_repo_root()
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp_root = Path(tmpdir)
+        tmp_l1_dir = tmp_root / "src" / "race_bringup" / "config" / "ORIN1"
+        tmp_lut_dir = tmp_root / "src" / "control" / "steering_lookup" / "cfg"
+        tmp_l1_dir.mkdir(parents=True)
+        tmp_lut_dir.mkdir(parents=True)
+        shutil.copy2(real_root / "src" / "race_bringup" / "config" / "ORIN1" / "l1_params.yaml", tmp_l1_dir / "l1_params.yaml")
+        applied = apply_sysid_to_orin1(tmp_root, lut_path, fitted["mu_eff"], delay_info["recommended_t_delay_s"])
+        assert Path(applied["l1_params_bak"]).is_file()
+        assert Path(applied["lut_csv"]).is_file() and Path(applied["lut_csv"]).stat().st_size > 1000
+        tmp_rp = yaml.safe_load(Path(applied["l1_params"]).read_text())["controller"]["ros__parameters"]
+        assert tmp_rp["LU_table"] == "ORIN1_sysid_pacejka"
+        assert abs(float(tmp_rp["lattice_mu_eff"]) - round(fitted["mu_eff"], 3)) < 1e-6
+    print("[PASS] Synthetic SysID + unseen val-bag fidelity gate + --apply tempdir check verified!")
     return 0
 
 
@@ -719,6 +831,8 @@ def main() -> int:
     ap.add_argument("--wheelbase", type=float, default=0.300, help="Vehicle wheelbase [m] (ORIN1=0.300)")
     ap.add_argument("--mass", type=float, default=3.47, help="Vehicle mass [kg]")
     ap.add_argument("--iz", type=float, default=0.04712, help="Vehicle yaw inertia Iz [kg*m^2]")
+    ap.add_argument("--apply", action="store_true", help="Apply fitted LUT & params to ORIN1 (requires --val-bag PASS)")
+    ap.add_argument("--apply-target-dir", default="", help="Optional repo root override for --apply")
     ap.add_argument("--synthetic-test", action="store_true", help="Run built-in synthetic ground-truth validation")
     args = ap.parse_args()
 
@@ -830,6 +944,21 @@ def main() -> int:
             f"[WARNING] Total delay {delay_info['recommended_t_delay_s']*1e3:.1f} ms exceeds Soteria 50 ms cliff!",
             file=sys.stderr,
         )
+    if args.apply:
+        if val_bag_fidelity is None or val_bag_fidelity.get("fidelity_gate_pass") is not True:
+            print(
+                "[REFUSED] --apply requires --val-bag with SIM-VS-REAL FIDELITY GATE: PASS",
+                file=sys.stderr,
+            )
+            return 3
+        target_root = Path(args.apply_target_dir) if args.apply_target_dir else _find_repo_root()
+        applied = apply_sysid_to_orin1(
+            target_root,
+            lut_path,
+            fitted["mu_eff"],
+            delay_info["recommended_t_delay_s"],
+        )
+        print(f"[APPLIED] Updated ORIN1 config & Pacejka LUT: {json.dumps(applied)}")
     return 0
 
 

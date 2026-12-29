@@ -326,10 +326,10 @@ record: ## Safe whitelisted rosbag logging without CPU/IO drop: make record [NAM
 		docker compose exec -e CYCLONEDDS_URI="file:///etc/cyclonedds.xml" -it $(SERVICE) ros2 bag record -o "$$BAG_DIR" $$TOPICS --compression-mode file --compression-format zstd --max-cache-size 67108864; \
 	fi
 
-sysid: ## Run Day-1 ROS 2 bag SysID fitter (Pacejka LUT + Soteria delay): make sysid BAG=assets/bags/sysid_run1 [VAL_BAG=assets/bags/sysid_val1] [OUT=out/sysid]
-	@[ -n "$(BAG)" ] || (echo "[!] Error: BAG argument required (e.g. make sysid BAG=assets/bags/sysid_run1 [VAL_BAG=assets/bags/sysid_val1] [OUT=out/sysid])"; exit 1)
+sysid: ## Run Day-1 ROS 2 bag SysID fitter (Pacejka LUT + Soteria delay): make sysid BAG=assets/bags/sysid_run1 [VAL_BAG=assets/bags/sysid_val1] [OUT=out/sysid] [APPLY=true]
+	@[ -n "$(BAG)" ] || (echo "[!] Error: BAG argument required (e.g. make sysid BAG=assets/bags/sysid_run1 [VAL_BAG=assets/bags/sysid_val1] [OUT=out/sysid] [APPLY=true])"; exit 1)
 	@if [ -f /opt/ros/humble/setup.bash ]; then \
-		bash -c "source /opt/ros/humble/setup.bash && source out/install/setup.bash 2>/dev/null || true; python3 scripts/sysid_from_bag.py '$(BAG)' --out-dir '$(or $(OUT),out/sysid)'$(if $(VAL_BAG), --val-bag '$(VAL_BAG)',)"; \
+		bash -c "source /opt/ros/humble/setup.bash && source out/install/setup.bash 2>/dev/null || true; python3 scripts/sysid_from_bag.py '$(BAG)' --out-dir '$(or $(OUT),out/sysid)'$(if $(VAL_BAG), --val-bag '$(VAL_BAG)',)$(if $(filter true 1 TRUE,$(APPLY)), --apply,)"; \
 	else \
-		docker compose exec -T -e DISPLAY= -u $(USER) $(SERVICE) bash -c "source /opt/ros/humble/setup.bash && source out/install/setup.bash 2>/dev/null || true; python3 scripts/sysid_from_bag.py '$(BAG)' --out-dir '$(or $(OUT),out/sysid)'$(if $(VAL_BAG), --val-bag '$(VAL_BAG)',)"; \
+		docker compose exec -T -e DISPLAY= -u $(USER) $(SERVICE) bash -c "source /opt/ros/humble/setup.bash && source out/install/setup.bash 2>/dev/null || true; python3 scripts/sysid_from_bag.py '$(BAG)' --out-dir '$(or $(OUT),out/sysid)'$(if $(VAL_BAG), --val-bag '$(VAL_BAG)',)$(if $(filter true 1 TRUE,$(APPLY)), --apply,)"; \
 	fi

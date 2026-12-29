@@ -366,9 +366,13 @@ class Controller(Node):
             except Exception:
                 pass
 
-        mppi_t_delay = float(self.get_parameter('mppi_t_delay').value) if self.has_parameter('mppi_t_delay') else 0.045
-        mppi_mu_eff = float(self.get_parameter('mppi_mu_eff').value) if self.has_parameter('mppi_mu_eff') else 0.72
-        mppi_max_steer_rate = float(self.get_parameter('mppi_max_steer_rate').value) if self.has_parameter('mppi_max_steer_rate') else 2.8
+        mppi_t_delay = float(self.get_parameter('mppi_t_delay').value) if self.has_parameter('mppi_t_delay') else float(self.l1_params.get('mppi_t_delay', 0.045))
+        mppi_mu_eff = float(self.get_parameter('mppi_mu_eff').value) if self.has_parameter('mppi_mu_eff') else float(self.l1_params.get('mppi_mu_eff', 0.72))
+        mppi_max_steer_rate = float(self.get_parameter('mppi_max_steer_rate').value) if self.has_parameter('mppi_max_steer_rate') else float(self.l1_params.get('mppi_max_steer_rate', 2.8))
+        self.get_logger().info(
+            f"[MPPI] Loaded mu_eff={mppi_mu_eff:.3f}, t_delay={mppi_t_delay * 1e3:.1f}ms, "
+            f"max_steer_rate={mppi_max_steer_rate:.2f} rad/s, wheelbase={self.wheelbase:.3f}m"
+        )
 
         self.mppi_controller = MPPI_Controller(
             wheelbase=self.wheelbase,
@@ -409,9 +413,14 @@ class Controller(Node):
             except Exception:
                 pass
 
-        t_delay = float(self.get_parameter('lattice_t_delay').value) if self.has_parameter('lattice_t_delay') else 0.045
-        mu_eff = float(self.get_parameter('lattice_mu_eff').value) if self.has_parameter('lattice_mu_eff') else 0.72
-        max_steer_rate = float(self.get_parameter('lattice_max_steer_rate').value) if self.has_parameter('lattice_max_steer_rate') else 2.8
+        l1_p = getattr(self, 'l1_params', None) or {}
+        t_delay = float(self.get_parameter('lattice_t_delay').value) if self.has_parameter('lattice_t_delay') else float(l1_p.get('lattice_t_delay', 0.045))
+        mu_eff = float(self.get_parameter('lattice_mu_eff').value) if self.has_parameter('lattice_mu_eff') else float(l1_p.get('lattice_mu_eff', 0.72))
+        max_steer_rate = float(self.get_parameter('lattice_max_steer_rate').value) if self.has_parameter('lattice_max_steer_rate') else float(l1_p.get('lattice_max_steer_rate', 2.8))
+        self.get_logger().info(
+            f"[LATTICE] Loaded mu_eff={mu_eff:.3f}, t_delay={t_delay * 1e3:.1f}ms, "
+            f"max_steer_rate={max_steer_rate:.2f} rad/s, wheelbase={self.wheelbase:.3f}m"
+        )
 
         self.lattice_planner = FrenetLatticePlanner(
             wheelbase=self.wheelbase,

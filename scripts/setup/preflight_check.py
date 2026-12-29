@@ -165,6 +165,16 @@ def check_ros_and_orin1_config(rec: CheckRecorder, repo: Path) -> Tuple[str, str
         imu_topic = str(l1.get("imu_topic", "/vesc/sensors/imu/raw"))
         imu_axis = str(l1.get("imu_long_accel_axis", "-y"))
         rec.add("PASS", "ORIN1 IMU config", f"imu_topic={imu_topic}, imu_long_accel_axis={imu_axis}")
+
+        if "lattice_mu_eff" in l1 and "lattice_t_delay" in l1:
+            mu_eff = float(l1["lattice_mu_eff"])
+            t_delay = float(l1["lattice_t_delay"])
+            if 0.35 <= mu_eff <= 1.10 and 0.0 <= t_delay <= 0.15:
+                rec.add("PASS", "ORIN1 LATTICE dynamics", f"lattice_mu_eff={mu_eff:.3f}, lattice_t_delay={t_delay:.4f} s")
+            else:
+                rec.add("FAIL", "ORIN1 LATTICE dynamics", f"Out of range: lattice_mu_eff={mu_eff}, lattice_t_delay={t_delay}")
+        else:
+            rec.add("WARN", "ORIN1 LATTICE dynamics", "Missing lattice_mu_eff / lattice_t_delay in ORIN1/l1_params.yaml (defaults 0.72 / 0.045 s)")
     else:
         rec.add("FAIL", "ORIN1 l1_params.yaml", f"Missing or PyYAML unavailable ({l1_path})")
 
@@ -215,6 +225,17 @@ def check_numba_and_lattice(rec: CheckRecorder, repo: Path) -> None:
     except Exception as exc:
         rec.add("FAIL", "Core imports", f"{exc}")
         return
+
+    diag_missing = []
+    for mod in ("rosbag2_py", "PIL", "matplotlib", "sklearn", "yaml"):
+        try:
+            __import__(mod)
+        except Exception as exc:
+            diag_missing.append(f"{mod} ({exc})")
+    if diag_missing:
+        rec.add("FAIL", "Diagnostic/SysID imports", "Missing: " + ", ".join(diag_missing))
+    else:
+        rec.add("PASS", "Diagnostic/SysID imports", "rosbag2_py, PIL, matplotlib, sklearn, yaml OK")
 
     try:
         planner = FrenetLatticePlanner(wheelbase=0.30, max_steer_rate=2.8, mu_eff=0.72, t_delay=0.045)
@@ -394,6 +415,39 @@ def run_imu_sign_test(rec: CheckRecorder, imu_topic: str, imu_axis: str) -> None
         rec.add("FAIL", "IMU sign test", f"Peak pos=+{peak_pos:.2f}, neg={peak_neg:.2f} m/s^2 — flip imu_long_accel_axis in ORIN1/l1_params.yaml!")
 
 
+def check_launch_dry_parse(rec: CheckRecorder, repo: Path) -> None:
+    print(f"\n{CYAN}=== 3b. Launch File Dry-Parse ==={RESET}")
+    try:
+        import importlib.util
+        from launch.actions import DeclareLaunchArgument
+        from ament_index_python.packages import get_package_share_directory
+        get_package_share_directory("race_bringup")
+    except Exception as exc:
+        rec.add("SKIP", "Launch dry-parse", f"ROS 2 launch environment unavailable ({exc})")
+        return
+
+    launch_dir = repo / "src" / "race_bringup" / "launch"
+    expected_args = {"ctrl_algo", "racecar_version", "LU_table"}
+    for fname in ("timetrials_launch.py", "qualifying_launch.py", "head_to_head_launch.py"):
+        fpath = launch_dir / fname
+        if not fpath.is_file():
+            rec.add("FAIL", f"Launch {fname}", f"Missing {fpath}")
+            continue
+        try:
+            spec = importlib.util.spec_from_file_location(fpath.stem, str(fpath))
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            ld = mod.generate_launch_description()
+            declared = {e.name for e in ld.entities if isinstance(e, DeclareLaunchArgument)}
+            missing = sorted(expected_args - declared)
+            if missing:
+                rec.add("FAIL", f"Launch {fname}", f"Missing launch args: {missing}")
+            else:
+                rec.add("PASS", f"Launch {fname}", f"generate_launch_description() OK ({len(declared)} args)")
+        except Exception as exc:
+            rec.add("FAIL", f"Launch {fname}", f"{exc}")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="ORIN1 & Sim2Real Pre-Flight Readiness Checker")
     ap.add_argument("--mode", choices=["live", "offline"], default="live", help="Check mode (live spins ROS 2 topics)")
@@ -407,6 +461,7 @@ def main() -> int:
     check_hardware_and_network(rec)
     imu_topic, imu_axis = check_ros_and_orin1_config(rec, repo)
     check_numba_and_lattice(rec, repo)
+    check_launch_dry_parse(rec, repo)
 
     if args.mode == "live":
         check_live_ros_topics(rec, args.duration, imu_topic)

@@ -4,6 +4,13 @@ controller:
     # ── ORIN1 ICM-20948 IMU topic & longitudinal accel axis (verify sign on Day-1 bench roll) ──
     imu_topic: "/imu/data_raw"
     imu_long_accel_axis: "x"          # base_link +x forward ("-y" is legacy 90-deg rotated VESC IMU)
+    # ── Dynamics parameters for LATTICE / MPPI (updated automatically by make sysid APPLY=true) ──
+    lattice_mu_eff: 0.72
+    lattice_t_delay: 0.045
+    lattice_max_steer_rate: 2.8
+    mppi_mu_eff: 0.72
+    mppi_t_delay: 0.045
+    mppi_max_steer_rate: 2.8
     # ── Lookahead distance: L1 = q_l1 + speed * m_l1, clipped to [t_clip_min, t_clip_max] ──
     # m_l1 = 0.70 provides sufficient lookahead at race speeds (v > 2.5 m/s) to prevent steering wobble / hunting
     t_clip_min: 0.42      # Responsive turn-in for tight hairpins without late apex overshoot
