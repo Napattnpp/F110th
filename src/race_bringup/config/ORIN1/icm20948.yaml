@@ -6,7 +6,7 @@
     frame_id: "imu_link"
     rate_hz: 60
 
-    accel_range_g: 2
+    accel_range_g: 4
     gyro_range_dps: 2000
     gyro_scale_z: 1.00515
     auto_calibrate_gyro: true

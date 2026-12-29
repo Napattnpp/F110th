@@ -175,6 +175,15 @@ def check_ros_and_orin1_config(rec: CheckRecorder, repo: Path) -> Tuple[str, str
                 rec.add("FAIL", "ORIN1 LATTICE dynamics", f"Out of range: lattice_mu_eff={mu_eff}, lattice_t_delay={t_delay}")
         else:
             rec.add("WARN", "ORIN1 LATTICE dynamics", "Missing lattice_mu_eff / lattice_t_delay in ORIN1/l1_params.yaml (defaults 0.72 / 0.045 s)")
+
+        if "traction_max_accel" in l1:
+            t_acc = float(l1["traction_max_accel"])
+            if 0.8 <= t_acc <= 4.0:
+                rec.add("PASS", "ORIN1 traction limiter", f"traction_max_accel={t_acc:.2f} m/s^2 (asymmetric; braking un-choked)")
+            else:
+                rec.add("WARN", "ORIN1 traction limiter", f"traction_max_accel={t_acc:.2f} m/s^2 (expected 0.8..4.0)")
+        else:
+            rec.add("WARN", "ORIN1 traction limiter", "Missing traction_max_accel in ORIN1/l1_params.yaml (disabled)")
     else:
         rec.add("FAIL", "ORIN1 l1_params.yaml", f"Missing or PyYAML unavailable ({l1_path})")
 
@@ -204,8 +213,54 @@ def check_ros_and_orin1_config(rec: CheckRecorder, repo: Path) -> Tuple[str, str
             )
         else:
             rec.add("PASS", "ORIN1 servo symmetry", f"-{right_rad:.3f} / +{left_rad:.3f} rad")
+
+        ti_acc = float(vcfg.get("throttle_interpolator", {}).get("ros__parameters", {}).get("max_acceleration", 0.0))
+        if ti_acc >= 3.5:
+            rec.add("PASS", "ORIN1 smoother braking ceiling", f"throttle_interpolator max_acceleration={ti_acc:.2f} m/s^2 (>=3.5)")
+        else:
+            rec.add(
+                "WARN",
+                "ORIN1 smoother braking ceiling",
+                f"throttle_interpolator max_acceleration={ti_acc:.2f} m/s^2 (<3.5; symmetric smoother chokes emergency braking!)",
+            )
+
+        c_max = float(gp.get("current_max", 0.0))
+        if c_max > 45.0:
+            rec.add(
+                "WARN",
+                "ORIN1 VESC current_max",
+                f"current_max={c_max:.1f} A (>45 A; cap Motor Current Max to 25-35 A in VESC Tool on Day 1 for slippery floors!)",
+            )
+        else:
+            rec.add("PASS", "ORIN1 VESC current_max", f"current_max={c_max:.1f} A (<=45 A)")
     else:
         rec.add("FAIL", "ORIN1 vesc.yaml", f"Missing or PyYAML unavailable ({vesc_path})")
+
+    amcl_path = repo / "src" / "race_bringup" / "config" / "amcl.yaml"
+    if amcl_path.is_file() and yaml is not None:
+        with open(amcl_path, "r") as f:
+            ap = yaml.safe_load(f).get("amcl", {}).get("ros__parameters", {})
+        ra_s = float(ap.get("recovery_alpha_slow", 0.0))
+        ra_f = float(ap.get("recovery_alpha_fast", 0.0))
+        tf_tol = float(ap.get("transform_tolerance", 1.0))
+        if ra_s == 0.0 and ra_f == 0.0 and tf_tol <= 0.3:
+            rec.add("PASS", "AMCL anti-kidnap & TF guard", f"recovery_alpha=0.0/0.0, transform_tolerance={tf_tol:.2f} s")
+        else:
+            rec.add("WARN", "AMCL anti-kidnap & TF guard", f"recovery_alpha={ra_s}/{ra_f}, transform_tolerance={tf_tol:.2f} s (risk of mid-race jump/stale TF)")
+    else:
+        rec.add("WARN", "AMCL config", f"Missing {amcl_path}")
+
+    imu_cfg_path = repo / "src" / "race_bringup" / "config" / "ORIN1" / "icm20948.yaml"
+    if imu_cfg_path.is_file() and yaml is not None:
+        with open(imu_cfg_path, "r") as f:
+            ip = yaml.safe_load(f).get("/**", {}).get("ros__parameters", {})
+        ar_g = float(ip.get("accel_range_g", 2))
+        if ar_g >= 4.0:
+            rec.add("PASS", "ICM-20948 accel_range_g", f"±{ar_g:.0f}g (avoids false ±2g clipping)")
+        else:
+            rec.add("WARN", "ICM-20948 accel_range_g", f"±{ar_g:.0f}g (bump to >=4g to prevent impact clipping)")
+    else:
+        rec.add("WARN", "ICM-20948 config", f"Missing {imu_cfg_path}")
 
     return imu_topic, imu_axis
 

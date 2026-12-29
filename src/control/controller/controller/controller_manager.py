@@ -136,6 +136,12 @@ class Controller(Node):
         self.qual_speed_scale = 1.0
         self._last_recovery_exit_sec = None
         self._prev_state = "GB_TRACK"
+        self._prev_cmd_speed = 0.0
+        self._prev_cmd_time = None
+        self.traction_max_accel = 0.0
+        self.traction_launch_accel = 1.5
+        self.traction_launch_speed = 1.0
+        self.traction_corner_min_frac = 0.40
         self.waypoint_array_in_map = None
         self.speed_now = None
         self.yaw_rate_now = 0.0
@@ -175,6 +181,8 @@ class Controller(Node):
         else:
             self.get_logger().error(f"Invalid mode: {self.mode}")
             return
+
+        self.init_traction_limiter()
 
         # Subscribers
         #self.create_subscription(Config, '/l1_param_tuner/parameter_updates',self.l1_params_cb) #l1 param tuning/updating
@@ -893,6 +901,67 @@ class Controller(Node):
             pid_msg.input = input
             return pid_msg
 
+    def init_traction_limiter(self):
+        l1_p = getattr(self, 'l1_params', None) or {}
+        def _p(name, default):
+            if self.has_parameter(name):
+                return float(self.get_parameter(name).value)
+            return float(l1_p.get(name, default))
+
+        self.traction_max_accel = _p('traction_max_accel', 0.0)
+        self.traction_launch_accel = _p('traction_launch_accel', 1.5)
+        self.traction_launch_speed = _p('traction_launch_speed', 1.0)
+        self.traction_corner_min_frac = _p('traction_corner_min_frac', 0.40)
+        if self.traction_max_accel > 0.0:
+            self.get_logger().info(
+                f"[TRACTION] Enabled asymmetric limiter: max_accel={self.traction_max_accel:.2f} m/s^2, "
+                f"launch_accel={self.traction_launch_accel:.2f} m/s^2 (<{self.traction_launch_speed:.1f} m/s), "
+                f"corner_min_frac={self.traction_corner_min_frac:.2f}"
+            )
+
+    def apply_traction_limiter(self, speed_cmd: float, steer_cmd: float, now_sec: float) -> float:
+        """Asymmetric friction-circle accel limiter: never chokes braking or reverse."""
+        speed_cmd = float(speed_cmd)
+        if self.traction_max_accel <= 0.0 or speed_cmd <= 0.0:
+            self._prev_cmd_speed = max(0.0, speed_cmd)
+            self._prev_cmd_time = now_sec
+            return speed_cmd
+
+        if speed_cmd <= self._prev_cmd_speed:
+            self._prev_cmd_speed = speed_cmd
+            self._prev_cmd_time = now_sec
+            return speed_cmd
+
+        if self._prev_cmd_time is None:
+            dt = 1.0 / max(1.0, float(getattr(self, 'rate', 40)))
+        else:
+            dt = float(np.clip(now_sec - self._prev_cmd_time, 0.005, 0.10))
+
+        v_now = max(0.0, float(getattr(self, 'speed_now', 0.0) or 0.0))
+        lattice = getattr(self, 'lattice_planner', None)
+        if lattice is not None and hasattr(lattice, 'mu_hat'):
+            mu_now = float(lattice.mu_hat)
+        else:
+            l1_p = getattr(self, 'l1_params', None) or {}
+            mu_now = float(l1_p.get('lattice_mu_eff', 0.72))
+
+        a_max = min(self.traction_max_accel, 0.45 * mu_now * 9.81)
+        if v_now < self.traction_launch_speed:
+            a_max = min(a_max, self.traction_launch_accel)
+
+        wb = max(0.20, float(getattr(self, 'wheelbase', 0.30)))
+        ay_est = (v_now * v_now) * abs(math.tan(float(steer_cmd))) / wb
+        lat_frac = min(1.0, ay_est / max(1.0, mu_now * 9.81))
+        circle_scale = max(self.traction_corner_min_frac, math.sqrt(max(0.0, 1.0 - lat_frac * lat_frac)))
+        a_max *= circle_scale
+
+        # Prevent command runaway if wheels momentarily spin faster than ground
+        v_anchor = max(0.0, min(self._prev_cmd_speed, v_now + 0.35))
+        limited = min(speed_cmd, v_anchor + a_max * dt)
+        self._prev_cmd_speed = limited
+        self._prev_cmd_time = now_sec
+        return limited
+
     #############
     # MAIN LOOP #
     #############
@@ -909,14 +978,13 @@ class Controller(Node):
             if self.scan is not None and len(self.scan.ranges) > 0:
                 ranges = np.asarray(self.scan.ranges, dtype=np.float64)
                 n = len(ranges)
-                # In ROS LaserScan (-135 to +135 deg):
-                # Indices [0.25n:0.45n] are -67.5 to -13.5 deg (RIGHT side)
-                # Indices [0.55n:0.75n] are +13.5 to +67.5 deg (LEFT side)
-                # Filter out non-finite (inf/nan) LiDAR dropouts so inf <= inf never reverses into a wall
-                right_slice = ranges[int(n*0.25):int(n*0.45)]
-                left_slice = ranges[int(n*0.55):int(n*0.75)]
-                right_fin = right_slice[np.isfinite(right_slice) & (right_slice > 0.05)]
-                left_fin = left_slice[np.isfinite(left_slice) & (left_slice > 0.05)]
+                # Compute true angles wrapped to [-pi, +pi] so 270 deg sim and 360 deg RPLiDAR S1 behave identically
+                a_min = float(getattr(self.scan, 'angle_min', -2.3561945))
+                a_max = float(getattr(self.scan, 'angle_max', 2.3561945))
+                angles = ((np.linspace(a_min, a_max, n, dtype=np.float64) + math.pi) % (2.0 * math.pi)) - math.pi
+                finite_valid = np.isfinite(ranges) & (ranges > 0.05)
+                right_fin = ranges[(angles >= -1.18) & (angles <= -0.24) & finite_valid]
+                left_fin = ranges[(angles >= 0.24) & (angles <= 1.18) & finite_valid]
                 right_mean = float(np.median(right_fin)) if len(right_fin) > 0 else 10.0
                 left_mean = float(np.median(left_fin)) if len(left_fin) > 0 else 10.0
                 # If left wall is closer (left_mean <= right_mean), reverse-steer left (+0.22)
@@ -946,6 +1014,8 @@ class Controller(Node):
         else:
             speed, steer = 0.0, 0.0
 
+        now_sec = self.get_clock().now().nanoseconds * 1e-9
+        speed = self.apply_traction_limiter(speed, steer, now_sec)
 
         ack_msg = AckermannDriveStamped()
         ack_msg.header.stamp = self.get_clock().now().to_msg()

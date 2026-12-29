@@ -49,8 +49,10 @@ throttle_interpolator:
     servo_input_topic: commands/servo/unsmoothed_position
     servo_output_topic: commands/servo/position
 
-    # servo smoother - limits acceleration and smooths anything above limit
-    max_acceleration: 2.0 # meters/second^2 (limits acceleration to prevent wheel spin / slipping on smooth floors)
+    # Symmetric smoother limit: keep >= 4.0 so emergency braking is NEVER choked!
+    # Slick-floor wheelspin is prevented by controller_manager's asymmetric traction limiter
+    # (ORIN1/l1_params.yaml) + capping VESC Tool Motor Current Max to 25-35 A on Day 1.
+    max_acceleration: 4.5 # meters/second^2
     watchdog_timeout: 0.1 # seconds (cuts power immediately when joystick released)
     throttle_smoother_rate: 75.0 # messages/sec
     # servo smoother - limits rotation speed and smooths anything above limit
