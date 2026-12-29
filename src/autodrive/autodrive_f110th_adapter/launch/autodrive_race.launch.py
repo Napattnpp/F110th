@@ -26,7 +26,7 @@ def generate_launch_description():
     ctrl_algo_arg = DeclareLaunchArgument('ctrl_algo', default_value='LATTICE')
     localize_arg = DeclareLaunchArgument('localize', default_value='false')
     oracle_arg = DeclareLaunchArgument('oracle', default_value='false')
-    max_throttle_arg = DeclareLaunchArgument('max_throttle', default_value='0.45')
+    max_throttle_arg = DeclareLaunchArgument('max_throttle', default_value='0.25')
     launch_bridge_arg = DeclareLaunchArgument('launch_bridge', default_value='true')
     launch_foxglove_arg = DeclareLaunchArgument('launch_foxglove', default_value='true')
 

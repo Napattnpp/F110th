@@ -52,11 +52,11 @@ class AutoDriveF110thAdapter(Node):
         self.declare_parameter('max_steer_rad', 0.5236)
         self.declare_parameter('steering_sign', 1.0)
         self.declare_parameter('wheel_radius', 0.059)
-        self.declare_parameter('k_ff', 0.05)
-        self.declare_parameter('k_p', 0.12)
-        self.declare_parameter('k_i', 0.04)
-        self.declare_parameter('k_brake', 0.25)
-        self.declare_parameter('max_throttle', 0.45)
+        self.declare_parameter('k_ff', 0.025)
+        self.declare_parameter('k_p', 0.045)
+        self.declare_parameter('k_i', 0.012)
+        self.declare_parameter('k_brake', 0.18)
+        self.declare_parameter('max_throttle', 0.25)
         self.declare_parameter('min_throttle', -0.60)
         self.declare_parameter('cmd_timeout_s', 0.5)
         self.declare_parameter('control_rate_hz', 50.0)
@@ -399,7 +399,7 @@ class AutoDriveF110thAdapter(Node):
             self._speed_integral = 0.0
             throttle_cmd = _clamp(self.k_brake * err, self.min_throttle, self.max_throttle)
         else:
-            self._speed_integral = _clamp(self._speed_integral + err * dt, -5.0, 5.0)
+            self._speed_integral = _clamp(self._speed_integral + err * dt, -3.0, 3.0)
             throttle_raw = self.k_ff * self._target_speed + self.k_p * err + self.k_i * self._speed_integral
             throttle_cmd = _clamp(throttle_raw, self.min_throttle, self.max_throttle)
 

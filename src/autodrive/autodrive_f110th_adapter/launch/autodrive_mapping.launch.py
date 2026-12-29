@@ -13,7 +13,8 @@ def generate_launch_description():
     launch_bridge_arg = DeclareLaunchArgument('launch_bridge', default_value='true')
     launch_ftg_arg = DeclareLaunchArgument('launch_ftg', default_value='false')
     launch_foxglove_arg = DeclareLaunchArgument('launch_foxglove', default_value='true')
-    max_throttle_arg = DeclareLaunchArgument('max_throttle', default_value='0.45')
+    max_throttle_arg = DeclareLaunchArgument('max_throttle', default_value='0.15')
+    use_gt_odom_arg = DeclareLaunchArgument('use_ground_truth_odom', default_value='true')
 
     autodrive_bridge = Node(
         package='autodrive_roboracer',
@@ -33,10 +34,18 @@ def generate_launch_description():
         parameters=[{
             'max_throttle': LaunchConfiguration('max_throttle'),
             'use_sim_speed': True,
-            'use_ground_truth_odom': False,
+            'use_ground_truth_odom': LaunchConfiguration('use_ground_truth_odom'),
             'publish_odom_tf': True,
             'publish_map_tf': False,
         }],
+    )
+
+    slam_params_file = os.path.join(
+        get_package_share_directory('race_bringup'),
+        'config',
+        'ORIN1',
+        'slam',
+        'f1tenth_online_async.yaml',
     )
 
     slam_toolbox_launch = IncludeLaunchDescription(
@@ -49,6 +58,7 @@ def generate_launch_description():
         ),
         launch_arguments={
             'use_sim_time': 'false',
+            'slam_params_file': slam_params_file,
         }.items(),
     )
 
@@ -74,6 +84,7 @@ def generate_launch_description():
         launch_ftg_arg,
         launch_foxglove_arg,
         max_throttle_arg,
+        use_gt_odom_arg,
         autodrive_bridge,
         adapter_node,
         slam_toolbox_launch,
