@@ -77,6 +77,25 @@ def _plan_lattice_numba(
     n_obs = obs_frenet.shape[0]
     a_lat_lim = max(2.0, mu_eff * 9.81)
 
+    has_dyn_obs = False
+    has_static_ahead = False
+    nearest_static_s = 0.0
+    nearest_static_ds = 1e9
+    for o in range(n_obs):
+        if obs_frenet[o, 4] < 0.5:
+            has_dyn_obs = True
+        else:
+            ds_st = (obs_frenet[o, 0] - s0) % track_len
+            if 0.0 < ds_st < 10.5 and ds_st < nearest_static_ds:
+                nearest_static_ds = ds_st
+                nearest_static_s = obs_frenet[o, 0]
+                has_static_ahead = True
+    v_static_pass = 4.8 * math.sqrt(mu_eff)
+    if v_static_pass < 3.0:
+        v_static_pass = 3.0
+    elif v_static_pass > 4.2:
+        v_static_pass = 4.2
+
     horizons = np.array([1.6, 3.0, 5.2], dtype=np.float64)
     fracs = np.array([-0.95, -0.75, -0.50, -0.25, 0.0, 0.25, 0.50, 0.75, 0.95], dtype=np.float64)
 
@@ -188,8 +207,15 @@ def _plan_lattice_numba(
                 mu_local = mu_straight if abs_k < 0.20 else mu_corner
                 v_lat = math.sqrt((mu_local * 9.81 * 0.92) / max(abs_k, 0.05))
                 v_m = wp_v[idx]
-                if n_obs > 0 and abs(d_f) > 0.15 and abs_k < 0.22:
+                if has_dyn_obs and abs(d_f) > 0.15 and abs_k < 0.22:
                     v_m = v_m * 1.12
+                if has_static_ahead:
+                    rem_s = (nearest_static_s - s_m) % track_len
+                    if 0.0 <= rem_s <= 10.5:
+                        dist_zone = (rem_s - 1.5) if rem_s > 1.5 else 0.0
+                        v_pre = math.sqrt(v_static_pass * v_static_pass + 2.0 * (0.85 * a_brake) * dist_zone)
+                        if v_pre < v_m:
+                            v_m = v_pre
                 if v_lat < v_m:
                     v_m = v_lat
                 if max_speed < v_m:
