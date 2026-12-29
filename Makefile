@@ -8,7 +8,7 @@ ORIGINAL_XAUTHORITY := $(XAUTHORITY)
 -include .env
 export
 
-.PHONY: help setup bootstrap configure build up attach stop clean push prune tuner optimize start_line benchmark monitor profile init_map finish_map clean_map clean_web map_status map_pipeline hardware_check network_check preflight latency_check record sysid evaluate pf_benchmark diagnose verify_h2h fuzz_h2h eval_h2h
+.PHONY: help setup bootstrap configure build up attach stop clean push prune tuner optimize start_line benchmark monitor profile init_map finish_map clean_map clean_web map_status map_pipeline hardware_check network_check preflight check_map latency_check record sysid evaluate pf_benchmark diagnose verify_h2h fuzz_h2h eval_h2h
 
 ifneq ($(wildcard /.dockerenv),)
     PYTHON := python3
@@ -86,6 +86,13 @@ preflight: ## Run ORIN1/sim pre-flight hardware, config, Numba JIT, and live ROS
 		bash -c "source /opt/ros/humble/setup.bash && source out/install/setup.bash 2>/dev/null || true; python3 scripts/setup/preflight_check.py --mode '$(or $(MODE),live)'$(if $(DURATION), --duration '$(DURATION)',)$(if $(filter true 1 TRUE,$(IMU_TEST)), --imu-sign-test,)"; \
 	else \
 		docker compose exec -T -e DISPLAY= -u $(USER) $(SERVICE) bash -c "source /opt/ros/humble/setup.bash && source out/install/setup.bash 2>/dev/null || true; python3 scripts/setup/preflight_check.py --mode '$(or $(MODE),live)'$(if $(DURATION), --duration '$(DURATION)',)$(if $(filter true 1 TRUE,$(IMU_TEST)), --imu-sign-test,)"; \
+	fi
+
+check_map: ## Run 4-bucket map drift, AMCL jump, and low-grip diagnostic: make check_map [MAP=ifac_roboracer] [BAG=...] [MODE=live] [DURATION=25] [OUT=...] [JSON_OUT=...]
+	@if [ -f /opt/ros/humble/setup.bash ]; then \
+		bash -c "source /opt/ros/humble/setup.bash && source out/install/setup.bash 2>/dev/null || true; python3 scripts/diagnose_map_drift.py --map '$(or $(MAP),ifac_roboracer)' $(if $(BAG),--bag '$(BAG)',--live --duration '$(or $(DURATION),25)')$(if $(OUT), --out '$(OUT)',)$(if $(JSON_OUT), --json-out '$(JSON_OUT)',)"; \
+	else \
+		docker compose exec -T -e DISPLAY= -u $(USER) $(SERVICE) bash -c "source /opt/ros/humble/setup.bash && source out/install/setup.bash 2>/dev/null || true; python3 scripts/diagnose_map_drift.py --map '$(or $(MAP),ifac_roboracer)' $(if $(BAG),--bag '$(BAG)',--live --duration '$(or $(DURATION),25)')$(if $(OUT), --out '$(OUT)',)$(if $(JSON_OUT), --json-out '$(JSON_OUT)',)"; \
 	fi
 
 bootstrap: ## Validate system dependencies and initialize .env and python virtual environment
