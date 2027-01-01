@@ -209,6 +209,74 @@ def test_corridor_degeneracy_inflates_vx_covariance():
     assert res.cov_vy < 0.5
 
 
+def test_duplicate_scan_skipped_preserves_velocity():
+    """Bitwise-identical stale scan while moving is skipped without halving/zeroing vx."""
+    segments = _build_racetrack_segments()
+    n_beams = 1080
+    angle_min = -2.35619
+    angle_max = 2.35619
+    angles = np.linspace(angle_min, angle_max, n_beams)
+    angle_inc = (angle_max - angle_min) / (n_beams - 1)
+
+    solver = ScanToScanOdom(laser_offset_x=0.165)
+    vx_gt = 4.0
+    dt = 0.05
+
+    r0 = _raycast_segments(0.0, 0.0, 0.0, angles, segments, laser_offset_x=0.165)
+    r1 = _raycast_segments(vx_gt * dt, 0.0, 0.0, angles, segments, laser_offset_x=0.165)
+    # r2 moved two ticks (0.40 m over 0.10 s) while stale scan r1_dup arrives at t=0.10 s
+    r2 = _raycast_segments(3.0 * vx_gt * dt, 0.0, 0.0, angles, segments, laser_offset_x=0.165)
+
+    assert solver.update(r0, angle_min, angle_inc, 0.0, imu_dtheta=0.0) is None
+    res1 = solver.update(r1, angle_min, angle_inc, dt, imu_dtheta=0.0)
+    assert res1 is not None
+    assert abs(res1.vx - vx_gt) / vx_gt < 0.05
+
+    # Duplicate scan while moving at 4.0 m/s must be skipped
+    assert solver.update(r1.copy(), angle_min, angle_inc, 2.0 * dt, imu_dtheta=0.0) is None
+
+    # Next fresh scan spans 2*dt (0.10 s) and 0.40 m -> still ~4.0 m/s
+    res2 = solver.update(r2, angle_min, angle_inc, 3.0 * dt, imu_dtheta=0.0)
+    assert res2 is not None
+    assert abs(res2.vx - vx_gt) / vx_gt < 0.05
+
+
+def test_jittered_cadence_zoh_integral_accuracy():
+    """Time-weighted window eliminates +22% ZOH overshoot on alternating 2:3 scan cadence."""
+    segments = _build_racetrack_segments()
+    n_beams = 1080
+    angle_min = -2.35619
+    angle_max = 2.35619
+    angles = np.linspace(angle_min, angle_max, n_beams)
+    angle_inc = (angle_max - angle_min) / (n_beams - 1)
+
+    solver = ScanToScanOdom(laser_offset_x=0.165, vel_window_size=4)
+    # True constant speed 1.6 m/s, but LiDAR frames arrive in pairs with alternating dt
+    # (0.117 s, 0.061 s) around fixed spatial step ds = 0.1424 m (exact Unity 2:3 aliasing pattern).
+    ds = 0.1424
+    dts = [0.117, 0.061] * 6  # 12 intervals
+    t = 0.0
+    x = 0.0
+    r0 = _raycast_segments(x, 0.0, 0.0, angles, segments, laser_offset_x=0.165)
+    assert solver.update(r0, angle_min, angle_inc, t, imu_dtheta=0.0) is None
+
+    v_hist = []
+    for dt in dts:
+        t += dt
+        x += ds
+        r = _raycast_segments(x, 0.0, 0.0, angles, segments, laser_offset_x=0.165)
+        res = solver.update(r, angle_min, angle_inc, t, imu_dtheta=0.0)
+        assert res is not None
+        assert not res.degenerate_x
+        v_hist.append(res.vx)
+
+    # Zero-order hold integral: each reported vx[i] is held for the *next* interval dts[i+1]
+    zoh_dist = sum(v_hist[i] * dts[i + 1] for i in range(len(dts) - 1))
+    gt_dist = ds * (len(dts) - 1)
+    rel_err = abs(zoh_dist - gt_dist) / gt_dist
+    assert rel_err < 0.05, f'ZOH integrated distance {zoh_dist:.3f}m vs gt {gt_dist:.3f}m (err={rel_err*100:.1f}%)'
+
+
 def test_ros2_lidar_odom_node_end_to_end():
     """End-to-end ROS 2 test: publish /scan + /imu/data_raw -> verify /lidar_odom vx (<5% error)."""
     rclpy = pytest.importorskip('rclpy')

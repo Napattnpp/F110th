@@ -142,14 +142,14 @@ class AutoDriveF110thAdapter(Node):
         # Vehicle & control parameters
         self.declare_parameter('max_steer_rad', 0.5236)
         self.declare_parameter('steering_sign', 1.0)
-        # Empirically calibrated from AutoDRIVE Unity IPS vs encoder displacement (0.059 overshot by +22.5%)
-        self.declare_parameter('wheel_radius', 0.048)
+        # Empirically calibrated from AutoDRIVE Unity steady-state IPS vs encoder displacement (0.0576 m)
+        self.declare_parameter('wheel_radius', 0.0576)
         self.declare_parameter('k_ff', 0.025)
         self.declare_parameter('k_p', 0.045)
         self.declare_parameter('k_i', 0.012)
         self.declare_parameter('k_brake', 0.32)
-        self.declare_parameter('max_phys_accel', 4.5)
-        self.declare_parameter('max_phys_decel', 6.5)
+        self.declare_parameter('max_phys_accel', 1.2)
+        self.declare_parameter('max_phys_decel', 2.2)
         self.declare_parameter('max_throttle', 0.25)
         self.declare_parameter('min_throttle', -0.60)
         self.declare_parameter('cmd_timeout_s', 0.5)
@@ -695,7 +695,7 @@ class AutoDriveF110thAdapter(Node):
             0.0, 0.0, 0.0, 0.0, 1e6, 0.0,
             0.0, 0.0, 0.0, 0.0, 0.0, 0.05,
         ]
-        vx_cov = 0.50 if self._enc_slip_active else 0.02
+        vx_cov = 2.0 if self._enc_slip_active else 0.25
         odom.twist.covariance = [
             vx_cov, 0.0, 0.0, 0.0, 0.0, 0.0,
             0.0, 0.02, 0.0, 0.0, 0.0, 0.0,

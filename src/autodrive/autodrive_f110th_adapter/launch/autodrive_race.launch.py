@@ -161,7 +161,7 @@ def generate_launch_description():
                 executable='lidar_odom_node',
                 name='lidar_odom_node',
                 output='screen',
-                parameters=[{'laser_offset_x': 0.165, 'use_sim_time': False}],
+                parameters=[{'laser_offset_x': 0.2733, 'use_sim_time': False}],
             ),
             Node(
                 package='robot_localization',

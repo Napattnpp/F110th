@@ -59,7 +59,9 @@ class ScanToScanOdom:
         min_range_noise_std: float = 0.02,
         min_vel_cov: float = 0.01,
         max_vel_cov: float = 25.0,
-        degeneracy_hessian_thresh: float = 1.0,
+        degeneracy_hessian_thresh: float = 4.0,
+        degeneracy_ratio_thresh: float = 0.05,
+        vel_window_size: int = 4,
         max_step_translation: float = 1.0,
         max_linear_speed: float = 15.0,
         max_angular_speed: float = 8.0,
@@ -80,6 +82,7 @@ class ScanToScanOdom:
         self.min_vel_cov = float(min_vel_cov)
         self.max_vel_cov = float(max_vel_cov)
         self.degeneracy_hessian_thresh = float(degeneracy_hessian_thresh)
+        self.degeneracy_ratio_thresh = float(degeneracy_ratio_thresh)
         self.max_step_translation = float(max_step_translation)
         self.max_linear_speed = float(max_linear_speed)
         self.max_angular_speed = float(max_angular_speed)
@@ -88,9 +91,11 @@ class ScanToScanOdom:
         self._prev_normals: Optional[np.ndarray] = None
         self._prev_tree: Optional[cKDTree] = None
         self._prev_stamp: Optional[float] = None
+        self._prev_sub_ranges: Optional[np.ndarray] = None
         self._prev_vx: float = 0.0
         self._prev_vy: float = 0.0
         self._prev_vyaw: float = 0.0
+        self._vel_win: deque = deque(maxlen=max(1, int(vel_window_size)))
 
         # Cached beam angles for fixed scan geometry
         self._cached_n: int = 0
@@ -106,9 +111,11 @@ class ScanToScanOdom:
         self._prev_normals = None
         self._prev_tree = None
         self._prev_stamp = None
+        self._prev_sub_ranges = None
         self._prev_vx = 0.0
         self._prev_vy = 0.0
         self._prev_vyaw = 0.0
+        self._vel_win.clear()
 
     def _get_trig_tables(
         self, n_beams: int, angle_min: float, angle_increment: float
@@ -225,6 +232,9 @@ class ScanToScanOdom:
         pts, ref_pts, ref_normals = self.extract_points_and_normals(
             ranges, angle_min, angle_increment, scan_range_max=scan_range_max
         )
+        r_arr = np.asarray(ranges, dtype=np.float64)
+        stride, _, _ = self._get_trig_tables(r_arr.shape[0], angle_min, angle_increment) if r_arr.shape[0] > 0 else (1, None, None)
+        r_sub = r_arr[::stride] if r_arr.shape[0] > 0 else r_arr
 
         # First scan or invalid dt: initialize reference and return None
         if self._prev_tree is None or self._prev_stamp is None:
@@ -233,6 +243,7 @@ class ScanToScanOdom:
                 self._prev_normals = ref_normals
                 self._prev_tree = cKDTree(ref_pts)
                 self._prev_stamp = float(stamp_sec)
+                self._prev_sub_ranges = r_sub.copy()
             return None
 
         dt = float(stamp_sec) - self._prev_stamp
@@ -243,7 +254,24 @@ class ScanToScanOdom:
                 self._prev_normals = ref_normals
                 self._prev_tree = cKDTree(ref_pts)
                 self._prev_stamp = float(stamp_sec)
+                self._prev_sub_ranges = r_sub.copy()
+            self._vel_win.clear()
             return None
+
+        # Skip bitwise-duplicate consecutive scans while moving (e.g. simulator republishing stale scan)
+        if (
+            self._prev_sub_ranges is not None
+            and self._prev_sub_ranges.shape == r_sub.shape
+            and dt < 0.3
+            and (abs(self._prev_vx) > 0.15 or abs(self._prev_vyaw) > 0.05)
+        ):
+            f_cur = np.isfinite(r_sub)
+            f_prev = np.isfinite(self._prev_sub_ranges)
+            if np.array_equal(f_cur, f_prev) and (
+                not np.any(f_cur)
+                or float(np.max(np.abs(r_sub[f_cur] - self._prev_sub_ranges[f_cur]))) < 1e-6
+            ):
+                return None
 
         if pts.shape[0] < self.min_correspondences:
             return None
@@ -362,6 +390,7 @@ class ScanToScanOdom:
             self._prev_normals = ref_normals
             self._prev_tree = cKDTree(ref_pts)
             self._prev_stamp = float(stamp_sec)
+            self._prev_sub_ranges = r_sub.copy()
 
         # Convert displacement in frame_{k-1} to midpoint body-frame velocity
         half_th_est = 0.5 * theta
@@ -383,6 +412,7 @@ class ScanToScanOdom:
             cov_vy = self.max_vel_cov
             cov_vyaw = self.max_vel_cov
             degenerate_x = True
+            self._vel_win.clear()
         else:
             # Degeneracy-aware covariance from unregularized Gauss-Newton Hessian
             if last_residuals.size >= self.min_correspondences:
@@ -398,7 +428,11 @@ class ScanToScanOdom:
                 cov_delta = np.diag([1.0, 1.0, 1.0])
 
             inv_dt2 = 1.0 / (dt * dt)
-            degenerate_x = bool(H_data[0, 0] < self.degeneracy_hessian_thresh)
+            h_trace = max(1e-6, float(H_data[0, 0] + H_data[1, 1]))
+            degenerate_x = bool(
+                H_data[0, 0] < self.degeneracy_hessian_thresh
+                or (H_data[0, 0] / h_trace) < self.degeneracy_ratio_thresh
+            )
 
             cov_vx = float(
                 np.clip(cov_delta[0, 0] * inv_dt2, self.min_vel_cov, self.max_vel_cov)
@@ -411,6 +445,13 @@ class ScanToScanOdom:
             )
             if degenerate_x:
                 cov_vx = self.max_vel_cov
+                self._vel_win.clear()
+            else:
+                self._vel_win.append((dx_body, dy_body, theta, dt))
+                tot_dt = sum(item[3] for item in self._vel_win)
+                vx = sum(item[0] for item in self._vel_win) / tot_dt
+                vy = sum(item[1] for item in self._vel_win) / tot_dt
+                vyaw = sum(item[2] for item in self._vel_win) / tot_dt
 
             self._prev_vx = vx
             self._prev_vy = vy
@@ -481,7 +522,9 @@ if _ROS2_AVAILABLE:
             self.declare_parameter('imu_yaw_weight', 200.0)
             self.declare_parameter('min_vel_cov', 0.02)
             self.declare_parameter('max_vel_cov', 25.0)
-            self.declare_parameter('degeneracy_hessian_thresh', 1.0)
+            self.declare_parameter('degeneracy_hessian_thresh', 4.0)
+            self.declare_parameter('degeneracy_ratio_thresh', 0.05)
+            self.declare_parameter('vel_window_size', 4)
 
             scan_topic = self.get_parameter('scan_topic').value
             imu_topic = self.get_parameter('imu_topic').value
@@ -503,6 +546,8 @@ if _ROS2_AVAILABLE:
                 min_vel_cov=self.get_parameter('min_vel_cov').value,
                 max_vel_cov=self.get_parameter('max_vel_cov').value,
                 degeneracy_hessian_thresh=self.get_parameter('degeneracy_hessian_thresh').value,
+                degeneracy_ratio_thresh=self.get_parameter('degeneracy_ratio_thresh').value,
+                vel_window_size=self.get_parameter('vel_window_size').value,
             )
 
             # Integrated SE(2) pose in odom_frame_id (for visualization / diagnostics)
@@ -584,7 +629,8 @@ if _ROS2_AVAILABLE:
                 imu_dtheta=imu_dtheta,
                 scan_range_max=msg.range_max,
             )
-            self._last_scan_stamp = stamp_sec
+            if res is not None or self._last_scan_stamp is None:
+                self._last_scan_stamp = stamp_sec
 
             if res is None:
                 return
