@@ -28,7 +28,7 @@ particle_filter:
     rangelib_variant: 2                  # RangeLib variant. Variant 2 is optimal for GPU ray marching ('rmgpu').
     theta_discretization: 112            # Number of angular bins for ray matching. Leave at 112 for standard performance.
     max_range: 10                        # Max LiDAR range in meters to evaluate. Matches physical scanner limit.
-    angle_step: 6                       # Downsample step size for scan rays. Evaluating every N-th ray saves computation.
+    angle_step: 12                       # Downsample step size (~90 rays on 1080-beam LiDAR; prevents float64 underflow, ERR-LOC-07).
                                          # (Tune: Increase step size if GPU/CPU usage is too high; decrease for more precision).
 
     # =========================================================================
