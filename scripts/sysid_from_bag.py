@@ -69,8 +69,23 @@ def load_ros2_bag(bag_dir: str) -> Dict[str, List[Tuple[float, float, object]]]:
         from rclpy.serialization import deserialize_message
         from rosidl_runtime_py.utilities import get_message
 
-        reader = rosbag2_py.SequentialReader()
-        storage_id = "mcap" if glob.glob(os.path.join(bag_dir, "*.mcap")) else "sqlite3"
+        info = {}
+        meta_path = os.path.join(bag_dir, "metadata.yaml")
+        if os.path.exists(meta_path):
+            with open(meta_path, "r", encoding="utf-8") as mf:
+                meta = yaml.safe_load(mf) or {}
+            info = meta.get("rosbag2_bagfile_information") or {}
+        storage_id = info.get("storage_identifier") or (
+            "mcap" if glob.glob(os.path.join(bag_dir, "*.mcap*")) else "sqlite3"
+        )
+        is_compressed = bool(info.get("compression_format")) or bool(
+            glob.glob(os.path.join(bag_dir, "*.zstd"))
+        )
+        reader = (
+            rosbag2_py.SequentialCompressionReader()
+            if is_compressed
+            else rosbag2_py.SequentialReader()
+        )
         reader.open(
             rosbag2_py.StorageOptions(uri=bag_dir, storage_id=storage_id),
             rosbag2_py.ConverterOptions(

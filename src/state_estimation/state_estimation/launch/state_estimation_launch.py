@@ -84,7 +84,8 @@ def generate_launch_description():
                     os.path.join(pkg_state_estimation, 'launch', 'ekf_launch.py')
                 ),
                 launch_arguments={
-                    'ekf_config': ekf_config
+                    'ekf_config': ekf_config,
+                    'use_sim_time': use_sim_time
                 }.items()
             )
         ]

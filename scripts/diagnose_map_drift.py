@@ -154,12 +154,27 @@ def _load_waypoints(
 
 def _load_bag_data(bag_dir: str) -> Dict[str, object]:
     import rosbag2_py
+    import yaml
     from rclpy.serialization import deserialize_message
     from rosidl_runtime_py.utilities import get_message
 
     bag_path = Path(bag_dir)
-    storage_id = "mcap" if any(bag_path.glob("*.mcap")) else "sqlite3"
-    reader = rosbag2_py.SequentialReader()
+    info: Dict[str, object] = {}
+    meta_path = bag_path / "metadata.yaml"
+    if meta_path.exists():
+        with open(meta_path, "r", encoding="utf-8") as mf:
+            meta = yaml.safe_load(mf) or {}
+        info = meta.get("rosbag2_bagfile_information") or {}
+    storage_id = str(
+        info.get("storage_identifier")
+        or ("mcap" if any(bag_path.glob("*.mcap*")) else "sqlite3")
+    )
+    is_compressed = bool(info.get("compression_format")) or any(bag_path.glob("*.zstd"))
+    reader = (
+        rosbag2_py.SequentialCompressionReader()
+        if is_compressed
+        else rosbag2_py.SequentialReader()
+    )
     reader.open(
         rosbag2_py.StorageOptions(uri=str(bag_path), storage_id=storage_id),
         rosbag2_py.ConverterOptions(input_serialization_format="cdr", output_serialization_format="cdr"),
